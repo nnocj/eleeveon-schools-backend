@@ -363,22 +363,23 @@ export class MembershipsService {
       return;
     }
 
-    if (
-      normalizedBranchId &&
-      !scope.branchIds.has(normalizedBranchId)
-    ) {
-      throw new ForbiddenException(
-        "You cannot manage memberships for this branch.",
-      );
+    // Branch authority is an exact school/branch pair, not school-wide authority.
+    if (normalizedBranchId) {
+      if (!normalizedSchoolId) throw new ForbiddenException("School is required for branch access.");
+      const permission = await this.prisma.userMembership.findFirst({
+        where: { accountId, userId: actor.id, active: true, status: "active",
+          schoolId: normalizedSchoolId,
+          OR: [
+            { role: "branch_admin", branchId: normalizedBranchId },
+            { role: { in: ["school_admin", "admin"] }, branchId: null },
+          ],
+        }, select: { id: true },
+      });
+      if (!permission) throw new ForbiddenException("You cannot manage memberships for this branch.");
+      return;
     }
-
-    if (
-      normalizedSchoolId &&
-      !scope.schoolIds.has(normalizedSchoolId)
-    ) {
-      throw new ForbiddenException(
-        "You cannot manage memberships for this school.",
-      );
+    if (normalizedSchoolId && !scope.schoolIds.has(normalizedSchoolId)) {
+      throw new ForbiddenException("You cannot manage memberships for this school.");
     }
 
     /*
@@ -808,6 +809,15 @@ export class MembershipsService {
       actor,
       existing.accountId,
     );
+
+    await this.assertAssignmentAllowed(actor, existing.accountId, existing.schoolId, existing.branchId);
+    if (this.normalizeMembershipRole(actor.role) === "branch_admin" &&
+        (dto.isDefault !== undefined ||
+         (dto.schoolId !== undefined && this.normalizeId(dto.schoolId) !== existing.schoolId) ||
+         (dto.branchId !== undefined && this.normalizeId(dto.branchId) !== existing.branchId) ||
+         (dto.teacherId !== undefined && this.normalizeId(dto.teacherId) !== existing.teacherId))) {
+      throw new ForbiddenException("Branch administrators cannot move or reassign existing memberships.");
+    }
 
     const role =
       dto.role !== undefined
