@@ -960,9 +960,12 @@ export class SyncService {
     const changedTables = new Set<string>();
     const tableCounts: Record<string, number> = {};
 
+    // Every record still gets the original tenant/integrity check. Read the
+    // same authenticated membership scope once per page, not once per row.
+    const pageScope = await this.actorTenantScope(actor);
     for (const record of page) {
       const integrity = await this.validateStoredPullRecord(
-        actor, record, accountId,
+        actor, record, accountId, pageScope,
       );
       // Never throw for invalid UUIDs before quarantining them.
       if (integrity.ok) {
@@ -999,6 +1002,18 @@ export class SyncService {
       lastPullAt: new Date(),
       lastSeenAt: new Date(),
     });
+
+    // Do not send a page if the active role or tenant grants changed during assembly.
+    await this.resolveWorkspaceMembership(actor, { ...dto, membershipId: membership.id });
+    const latestScope = await this.actorTenantScope(actor);
+    const sameIds = (a: Set<string>, b: Set<string>) =>
+      a.size === b.size && [...a].every(id => b.has(id));
+    if (latestScope.accountId !== pageScope.accountId ||
+        latestScope.accountWide !== pageScope.accountWide ||
+        !sameIds(latestScope.schoolIds, pageScope.schoolIds) ||
+        !sameIds(latestScope.branchIds, pageScope.branchIds)) {
+      throw new ForbiddenException("Workspace membership changed during download. Select your role again.");
+    }
 
     return {
       ok: true,
@@ -1532,8 +1547,9 @@ export class SyncService {
     tableName: string,
     payload: Record<string, any>,
     localId?: string,
+    pageScope?: Awaited<ReturnType<SyncService["actorTenantScope"]>>,
   ) {
-    const scope = await this.actorTenantScope(actor);
+    const scope = pageScope ?? await this.actorTenantScope(actor);
 
     if (scope.accountWide) return;
 
@@ -3744,6 +3760,7 @@ export class SyncService {
     actor: AuthUser,
     record: any,
     activeAccountId: string,
+    pageScope?: Awaited<ReturnType<SyncService["actorTenantScope"]>>,
   ): Promise<{
     ok: boolean;
     reason?: string;
@@ -3834,6 +3851,7 @@ export class SyncService {
             tableName,
             record.payload,
             record.localId,
+            pageScope,
           );
         } catch (error: any) {
           reasons.push(
