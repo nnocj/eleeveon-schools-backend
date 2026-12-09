@@ -862,10 +862,18 @@ export class SyncService {
       throw new BadRequestException("pageSize must be between 1 and 500.");
     }
 
-    // Relationship resolution must see ALL role-permitted tables, not only
-    // `tableNames`: parent->child and media->owner depend on other tables.
+    // School identity tables are tenant-scoped shared definitions for every
+    // role that is authorized to request them. They do not depend on class,
+    // student, parent, report or media relationships. Avoid scanning the
+    // entire school on the critical first-entry path. All other requests
+    // retain the full relationship-resolution candidate set.
+    const identityOnly = tables.every(table =>
+      ["schools", "branches", "schoolBranchSettings"].includes(table),
+    );
     const candidates = await this.prisma.syncRecord.findMany({
-      where: { accountId, tableName: { in: roleTables } },
+      where: { accountId, tableName: { in: identityOnly
+        ? roleTables.filter(table => ["schools", "branches", "schoolBranchSettings", "academicPeriods"].includes(table))
+        : roleTables } },
       orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
     });
 
