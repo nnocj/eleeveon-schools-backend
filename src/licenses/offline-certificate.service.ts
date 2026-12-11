@@ -32,7 +32,7 @@ export class OfflineCertificateService {
   }
   /** Isolated test account only. Registration is explicit; never settles payments. */
   async renewSubscription(args:{licenseId:string;installationId:string},actor:AuthUser, registerNew=false,reactivateReleased=false) {
-    const { renewablePilotEnabled, renewRegisteredSubscription } = await import('./renewable-subscription-renewal');
+    const { renewablePilotEnabled, renewRegisteredSubscription } = await import('./renewable-subscription-renewal.js');
     if(!actor?.id||actor.active===false||!renewablePilotEnabled(actor.accountId))throw new ForbiddenException('Renewable pilot unavailable');
     if(typeof args.licenseId!=='string'||!args.licenseId||args.licenseId.length>128||typeof args.installationId!=='string'||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(args.installationId)))throw new BadRequestException('Invalid renewal request');
     const keyId=process.env.ELEEVEON_OFFLINE_CERTIFICATE_KEY_ID;

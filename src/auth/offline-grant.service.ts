@@ -73,7 +73,7 @@ export class OfflineGrantService {
     const entitlement=await this.prisma.accountEntitlement.findUnique({where:{accountId:actor.accountId}});
     if(entitlement?.source!=='independent_subscription'||!entitlement.perpetualLicenseId||!entitlement.subscriptionId)return {available:false};
     const license=await this.prisma.perpetualLicense.findFirst({where:{id:entitlement.perpetualLicenseId,accountId:actor.accountId,acquisitionMode:'subscription'}});
-    if(!license||!['independent_essentials','independent_multi_device'].includes(license.licenseEdition))throw new ForbiddenException('Renewable entitlement requires review');
+    if(!license||(license.licenseEdition!=='independent_essentials'&&license.licenseEdition!=='independent_multi_device'))throw new ForbiddenException('Renewable entitlement requires review');
     return {available:true,accountId:actor.accountId,userId:actor.id};
   }
 
@@ -89,13 +89,13 @@ export class OfflineGrantService {
     return {...result,identity:{licenseId:license.id,subscriptionId:entitlement.subscriptionId,edition:license.licenseEdition}};
   }
 
-  async issueRenewable(actor: AuthenticatedSessionActor, input: {membershipId:string;licenseId:string;installationId:string}) {
+  async issueRenewable(actor: AuthenticatedSessionActor, input: {membershipId:string;licenseId:string;installationId:string}): Promise<Awaited<ReturnType<typeof import('./renewable-membership-grant.js').issueRenewableMembership>>> {
     if(!actor?.id||!actor.accountId||process.env.PAYSTACK_MODE!=='test'||process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_TEST_ACCOUNT!==actor.accountId||!input||![input.membershipId,input.licenseId,input.installationId].every(v=>typeof v==='string'&&v.length>0&&v.length<=128))throw new ForbiddenException('Renewable membership pilot unavailable');
     const certificate={keyId:process.env.ELEEVEON_OFFLINE_CERTIFICATE_KEY_ID,privateKeyPem:process.env.ELEEVEON_OFFLINE_CERTIFICATE_PRIVATE_KEY_PEM?.replace(/\\n/g,'\n')};
     const grant={keyId:process.env.ELEEVEON_OFFLINE_GRANT_KEY_ID,privateKeyPem:process.env.ELEEVEON_OFFLINE_GRANT_PRIVATE_KEY_PEM?.replace(/\\n/g,'\n')};
     if(!certificate.keyId||!certificate.privateKeyPem||!grant.keyId||!grant.privateKeyPem)throw new ServiceUnavailableException('Offline authorization signing is not configured');
     try {
-      const {issueRenewableMembership}=await import('./renewable-membership-grant');
+      const {issueRenewableMembership}=await import('./renewable-membership-grant.js');
       return await this.prisma.$transaction(tx=>issueRenewableMembership(tx,{...input,accountId:actor.accountId,userId:actor.id},{certificate:{keyId:certificate.keyId!,privateKeyPem:certificate.privateKeyPem!},grant:{keyId:grant.keyId!,privateKeyPem:grant.privateKeyPem!}}),{isolationLevel:'Serializable',timeout:15000});
     } catch {throw new ForbiddenException('Renewable membership unavailable; review membership, paid period and registered device.');}
   }

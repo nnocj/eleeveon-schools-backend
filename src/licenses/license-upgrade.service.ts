@@ -490,7 +490,8 @@ export class LicenseUpgradeService {
       if(meta.snapshot!==JSON.stringify(snap)||snap.amount!==p.amount)throw new BadRequestException('Quoted rights changed. Contact support to reconcile this payment.');
       const invoice=await tx.invoice.findFirst({where:{id:o.invoiceId!,accountId:actor.accountId,perpetualLicenseId:o.licenseId,total:p.amount,currency:'GHS'}});
       if(!invoice||invoice.status!=='issued'||invoice.amountPaid!==0||invoice.balance!==p.amount||this.upgradeMetadata(invoice.metadata).licenseUpgradeOfferId!==id)throw new BadRequestException('Invoice changed; reconcile before applying.');
-      const limits=Object.fromEntries(Object.entries(snap.limits).map(([k,v])=>[this.upgradeFields[k as keyof typeof this.upgradeFields],v]));
+      const upgradeFields = this.upgradeFields;
+      const limits=Object.fromEntries(Object.entries(snap.limits).map(([k,v])=>[upgradeFields[k as keyof typeof upgradeFields],v]));
       if(snap.versionGrant){
         await tx.licenseVersionEntitlement.create({data:{accountId:o.accountId,licenseId:o.licenseId,planId:o.license.planId,productCode:o.license.productCode,version:snap.version,...snap.versionGrant,status:'active',metadata:{source:'verified_version_upgrade',offerId:o.id,paymentId:p.id}}});
         await tx.perpetualLicense.update({where:{id:o.licenseId},data:{entitledVersion:snap.version,licensedMajorVersion:snap.versionGrant.majorVersion,upgradedAt:new Date()}});

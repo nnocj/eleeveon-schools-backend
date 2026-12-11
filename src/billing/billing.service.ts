@@ -1603,7 +1603,7 @@ export class BillingService {
     // the original local reference even if initialization lost its response.
     if(event==="charge.success"&&this.getPaystackMode()==="test"&&process.env.PAYSTACK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_CHECKOUT_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_WEBHOOK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_TEST_ACCOUNT){
       try {
-        const { settleRenewableWebhook } = await import("../licenses/renewable-subscription-webhook");
+        const { settleRenewableWebhook } = await import("../licenses/renewable-subscription-webhook.js");
         const renewable=await settleRenewableWebhook(this.prisma,reference);
         if(renewable)return renewable;
       } catch {

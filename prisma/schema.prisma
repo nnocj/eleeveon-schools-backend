@@ -2635,8 +2635,6 @@ model IndependentClassTeacher {
   @@index([accountId, schoolId, branchId, teacherId, status], map: "IndependentClassTeacher_accountId_schoolId_branchId_teacherId_s")
 }
 
-
-
 // Inactive Cloud migration staging; never queried by operational sync.
 model PackageMigrationCloudStage {
   accountId       String   @id
@@ -2651,11 +2649,11 @@ model PackageMigrationCloudStage {
 
 // Short-lived migration fence for SyncRecord writes only.
 model PackageMigrationSyncFence {
-  accountId          String   @id
+  accountId          String    @id
   token              String?
   ownerUserId        String?
   entitlementId      String?
   entitlementVersion Int?
   expiresAt          DateTime?
-  account            Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  account            Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
 }

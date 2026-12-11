@@ -273,7 +273,7 @@ export class SyncService {
         );
 
         if (enforceFeatureWrites) {
-          const feature = featureForSyncWrite(tableName, normalizedRecord.isDeleted);
+          const feature = featureForSyncWrite(tableName, Boolean(normalizedRecord.isDeleted));
           if (feature) {
             featureSnapshot ??= this.prisma.accountEntitlement.findUnique({
               where: { accountId },

@@ -252,7 +252,7 @@ export class DriveService {
   const keyId=process.env.ELEEVEON_OFFLINE_CERTIFICATE_KEY_ID,privateKeyPem=process.env.ELEEVEON_OFFLINE_CERTIFICATE_PRIVATE_KEY_PEM?.replace(/\\n/g,'\n');
   if(!keyId||!privateKeyPem)throw new ServiceUnavailableException('Renewable authorization signing unavailable');
   try{
-   const {renewRegisteredSubscription}=await import('../licenses/renewable-subscription-renewal');
+   const {renewRegisteredSubscription}=await import('../licenses/renewable-subscription-renewal.js');
    return await this.prisma.$transaction(async tx=>{
     const envelope=await renewRegisteredSubscription(tx,{accountId:u.accountId,userId:u.id,licenseId:input.licenseId,installationId:input.installationId},{keyId,privateKeyPem},undefined,false,input.membershipId);
     const c=JSON.parse(envelope.payload);
@@ -343,7 +343,7 @@ export class DriveService {
  async renewableInitialBackup(u:AuthUser,input:{licenseId:string;installationId:string;membershipId:string;subscriptionId:string;periodId:string;writerSecret:string;generation:number;encrypted:string;digest:string;previousId?:string}){
   if(!input||process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_DRIVE_SETUP_TEST_ACCOUNT!==u.accountId||process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_PUBLICATION_TEST_ACCOUNT!==u.accountId||!managedProposalSyncEnabled(u.accountId))throw new ForbiddenException('Initial renewable backup disabled');
   const recurring=input.previousId!==undefined;if(recurring&&(typeof input.previousId!=='string'||!/^[a-zA-Z0-9_-]{1,200}$/.test(input.previousId)))throw new BadRequestException('Invalid previous backup identity');
-  const {INITIAL_BACKUP_LIMIT,verifyInitialSchoolSnapshot}=await import('./renewable-initial-backup');const encrypted=input.encrypted;
+  const {INITIAL_BACKUP_LIMIT,verifyInitialSchoolSnapshot}=await import('./renewable-initial-backup.js');const encrypted=input.encrypted;
   if(typeof encrypted!=='string'||Buffer.byteLength(encrypted)>INITIAL_BACKUP_LIMIT||!encrypted||typeof input.digest!=='string'||createHash('sha256').update(encrypted).digest('hex')!==input.digest||!Number.isSafeInteger(input.generation)||input.generation<1)throw new BadRequestException('Invalid initial backup');
   const proof=await this.renewableOwnerRecoveryProof(u,input),{revision,...binding}=proof;const base=this.id(u.accountId),writerId=base+':journal-writer-v1',keyId=base+':managed-recovery-key-v1',reservationId=base+':renewable-initial-backup-v1'+(recurring?':next:'+createHash('sha256').update(input.previousId!).digest('hex'):''),provider='independent_renewable_initial_backup',digest=this.writerDigest(input.writerSecret);
   if(this.automaticBackupBusy.has(u.accountId))throw new ConflictException('Authoritative synchronization busy');this.automaticBackupBusy.add(u.accountId);
@@ -359,7 +359,7 @@ export class DriveService {
    const verifyRecurring=async()=>{if(!recurring)return;await list();const h=await this.renewableManagedHistory(u,token),previous=h.published.find(f=>f.id===input.previousId);if(!previous)throw new ConflictException('Prior backup missing');
     const prior=await decryptStaffSource(await this.readExactDriveText(await this.google(token,'https://www.googleapis.com/drive/v3/files/'+previous.id+'?alt=media'),Number(previous.size),8*1024*1024),secret);
     const journalId=base+':journal-key-v1',j=await this.prisma.backupConnection.findUnique({where:{id:journalId}});if(!j||j.accountId!==u.accountId||j.provider!=='independent_journal_key'||j.status!=='active'||!j.credentialReference)throw new ConflictException('Journal key unavailable');const journalSecret=this.open(j.credentialReference,journalId);
-    const {verifyRecurringSchoolSnapshot}=await import('./renewable-recurring-backup');await verifyRecurringSchoolSnapshot(candidate,prior,u.accountId,input.licenseId,{list:page=>this.listJournalObjects(u,token,page),get:async id=>(await this.getJournalObject(u,token,id)).encrypted,key:async()=>journalSecret});
+    const {verifyRecurringSchoolSnapshot}=await import('./renewable-recurring-backup.js');await verifyRecurringSchoolSnapshot(candidate,prior,u.accountId,input.licenseId,{list:page=>this.listJournalObjects(u,token,page),get:async id=>(await this.getJournalObject(u,token,id)).encrypted,key:async()=>journalSecret});
     const currentKey=await this.prisma.backupConnection.findUnique({where:{id:journalId}});if(!currentKey||currentKey.status!=='active'||currentKey.credentialReference!==j.credentialReference)throw new ConflictException('Journal key changed');await guard();await list();};
    let file=await list();const valid=(r:any)=>r&&r.accountId===u.accountId&&r.provider===provider&&['active','completed'].includes(r.status)&&r.credentialReference===input.digest&&/^[a-zA-Z0-9_-]{1,200}$/.test(r.externalAccountId??'')&&r.metadata?.licenseId===input.licenseId&&r.metadata?.subscriptionId===input.subscriptionId&&r.metadata?.installationId===input.installationId&&r.metadata?.generation===input.generation&&r.metadata?.previousId===(input.previousId??undefined);
    if(reservation&&!valid(reservation)||file&&!reservation)throw new ConflictException('Existing backup or conflicting initial reservation');
@@ -461,7 +461,7 @@ export class DriveService {
   const authorize=async()=>{
    await this.staffRecoveryConsent(u);
    try{
-    const {renewRegisteredSubscription}=await import('../licenses/renewable-subscription-renewal');
+    const {renewRegisteredSubscription}=await import('../licenses/renewable-subscription-renewal.js');
     const scoped=await this.prisma.$transaction(async tx=>{
      const envelope=await renewRegisteredSubscription(tx,{accountId:u.accountId,userId:u.id,licenseId:input.licenseId,installationId:input.installationId},{keyId:certificate.keyId!,privateKeyPem:certificate.privateKeyPem!},undefined,false,input.membershipId);
      const c=JSON.parse(envelope.payload);
@@ -487,11 +487,11 @@ export class DriveService {
   if(!features)throw new ForbiddenException('Renewable feature policy unavailable');
   if(restore){
    const binding={accountId:u.accountId,scope:result.scope,licenseId:input.licenseId,installationId:input.installationId,subscriptionId:input.subscriptionId,periodId:input.periodId,membershipId:input.membershipId,userId:u.id};
-   const {prepareRenewableStaffRestore}=await import('./renewable-staff-summary');
+   const {prepareRenewableStaffRestore}=await import('./renewable-staff-summary.js');
    return {...binding,connected:result.connected,snapshot:result.snapshot?prepareRenewableStaffRestore(result.snapshot,features,proposalEvidence&&!!result.refreshEvidence):null,...(result.snapshot&&result.refreshEvidence?{refreshEvidence:result.refreshEvidence}:{})};
   }
   if(!result.snapshot)return {state:result.connected?'no-managed-backup':'drive-disconnected',summary:null};
-  const {summarizeRenewableStaffProjection}=await import('./renewable-staff-summary');
+  const {summarizeRenewableStaffProjection}=await import('./renewable-staff-summary.js');
   return {state:'ready',summary:summarizeRenewableStaffProjection(result.snapshot,features),createdAt:result.snapshot.createdAt};
  }
  /** Test-only submission. A durable reservation binds a single Drive object to
@@ -618,7 +618,7 @@ export class DriveService {
    let data:any,identity:unknown[];
    try{const payload=this.open(raw,tag);if(createHash('sha256').update(payload).digest('hex')!==reservation.credentialReference)throw Error('Fingerprint mismatch');data=JSON.parse(payload);identity=JSON.parse(data.scope);if(!Array.isArray(identity)||identity.length!==6||identity[0]!==u.accountId||identity[1]!==origin.membershipId||typeof data.mutation?.id!=='string'||createHash('sha256').update(JSON.stringify([data.scope,data.mutation.id])).digest('hex')!==tag)throw Error('Scope mismatch');}catch{throw new ConflictException('Encrypted proposal evidence invalid');}
    const m=await this.prisma.userMembership.findUnique({where:{id:origin.membershipId},include:{user:true}});
-   if(!m||m.accountId!==u.accountId||m.userId!==origin.userId||!['teacher','branch_admin'].includes(m.role)||m.role!==identity[2])throw new ForbiddenException('Original staff membership unavailable');
+   if(!m||m.accountId!==u.accountId||m.userId!==origin.userId||(m.role!=='teacher'&&m.role!=='branch_admin')||m.role!==identity[2])throw new ForbiddenException('Original staff membership unavailable');
    const actor:AuthUser={id:m.userId,email:m.user.email,accountId:m.accountId,role:m.role,activeMembershipId:m.id};
    // Current paid period, original device. Never implicitly migrate a proposal to another device.
    const authorize=this.renewableStaffAuthorization(actor,{licenseId:origin.licenseId,installationId:origin.installationId,membershipId:m.id,subscriptionId:origin.subscriptionId,periodId:input.periodId});
@@ -691,10 +691,10 @@ export class DriveService {
   if(!key||key.accountId!==u.accountId||key.provider!=='independent_journal_key'||key.status!=='active'||!key.credentialReference)throw new ConflictException('Existing journal key required');
   const secret=this.open(key.credentialReference,keyId);if(!hash(secret))throw new ConflictException('Invalid journal key');
   const authorizeWriter=async()=>{await guard();const row=await readWriter();if(row.schemaVersion!==input.generation||Date.now()-row.updatedAt.getTime()>=120000)throw new ForbiddenException('Writer lease expired or changed');const c=await this.row(u),k=await this.prisma.backupConnection.findUnique({where:{id:keyId}});if(c?.status!=='active'||c.credentialReference!==connection.credentialReference||!k||k.accountId!==u.accountId||k.provider!==key.provider||k.status!=='active'||k.credentialReference!==key.credentialReference)throw new ConflictException('Drive or journal key changed');};
-  const {buildRenewableCorrection,sealRenewableCorrection,openRenewableCorrection,assertRenewableCorrection}=await import('./renewable-publication');
+  const {buildRenewableCorrection,sealRenewableCorrection,openRenewableCorrection,assertRenewableCorrection}=await import('./renewable-publication.js');
   const expected=async(createdAt:string,batchId:string,ownerEdit?:unknown)=>{
    if(ownerEdit!==undefined){
-    const {parseOwnerEdit,ownerEditTag,buildOwnerEdit}=await import('./renewable-owner-edit');
+    const {parseOwnerEdit,ownerEditTag,buildOwnerEdit}=await import('./renewable-owner-edit.js');
     const edit=parseOwnerEdit(ownerEdit),identity={accountId:u.accountId,userId:u.id,licenseId:input.licenseId,installationId:input.installationId};
     if(ownerEditTag(identity.accountId,identity.userId,identity.licenseId,identity.installationId,edit)!==input.tag)throw new BadRequestException('Owner edit tag mismatch');
     const rights=await this.renewableOwnerRecoveryProof(u,input,true);const directWriter=await readWriter();if(!(directWriter.metadata as any)?.renewableWriterV1)throw new ForbiddenException('Direct Owner edit requires a bound renewable writer');
@@ -704,8 +704,8 @@ export class DriveService {
     if(!recovery||recovery.accountId!==u.accountId||recovery.provider!=='independent_managed_recovery_key'||recovery.status!=='active'||!recovery.credentialReference)throw new ConflictException('Managed recovery key unavailable');
     const recoverySecret=this.open(recovery.credentialReference,recoveryId);if(!hash(recoverySecret))throw new ConflictException('Invalid recovery key');
     const source=await decryptStaffSource(await this.readExactDriveText(await this.google(token,'https://www.googleapis.com/drive/v3/files/'+latest.id+'?alt=media'),Number(latest.size),8*1024*1024),recoverySecret);
-    const {verifyInitialSchoolSnapshot}=await import('./renewable-initial-backup');verifyInitialSchoolSnapshot(source,u.accountId,input.licenseId,true);
-    const {catchUpStaffSnapshot}=await import('./staffJournalCatchup');const result=await catchUpStaffSnapshot(source,u.accountId,{list:page=>this.listJournalObjects(u,token,page),get:async id=>(await this.getJournalObject(u,token,id)).encrypted,key:async()=>secret},true,true);
+    const {verifyInitialSchoolSnapshot}=await import('./renewable-initial-backup.js');verifyInitialSchoolSnapshot(source,u.accountId,input.licenseId,true);
+    const {catchUpStaffSnapshot}=await import('./staffJournalCatchup.js');const result=await catchUpStaffSnapshot(source,u.accountId,{list:page=>this.listJournalObjects(u,token,page),get:async id=>(await this.getJournalObject(u,token,id)).encrypted,key:async()=>secret},true,true);
     if(!result.baseline||!result.receiptEvidence)throw new ConflictException('Verified journal history required');
     const freshHistory=await this.renewableManagedHistory(u,token),freshRecovery=await this.prisma.backupConnection.findUnique({where:{id:recoveryId}});
     if(freshHistory.pending.length||freshHistory.published[0]?.id!==latest.id||freshRecovery?.status!=='active'||freshRecovery.credentialReference!==recovery.credentialReference||JSON.stringify(await this.renewableOwnerRecoveryProof(u,input,true))!==JSON.stringify(rights))throw new ConflictException('Owner source changed');
@@ -741,7 +741,7 @@ export class DriveService {
   const receipts=[] as {id:string;tag:string;fingerprint:string}[];
   const token=await this.connectedAccessToken(u),connection=await this.row(u),keyId=this.id(u.accountId)+':journal-key-v1',key=await this.prisma.backupConnection.findUnique({where:{id:keyId}});
   if(connection?.status!=='active'||!connection.credentialReference||!key||key.accountId!==u.accountId||key.provider!=='independent_journal_key'||key.status!=='active'||!key.credentialReference)throw new ConflictException('Acknowledgement evidence unavailable');
-  const secret=this.open(key.credentialReference,keyId);const {openRenewableCorrection}=await import('./renewable-publication');
+  const secret=this.open(key.credentialReference,keyId);const {openRenewableCorrection}=await import('./renewable-publication.js');
   for(const item of result.proposalAcknowledgements??[]){
    const row=await this.prisma.backupConnection.findUnique({where:{id:this.id(u.accountId)+':renewable-staff-proposal-v1:'+item.tag}});
    const origin=(row?.metadata as any)?.renewableProposalOriginV1;
@@ -793,7 +793,7 @@ export class DriveService {
    let snapshot;let proposalAcknowledgements:{id:string;tag:string;fingerprint:string}[]|undefined;let refreshEvidence:{version:1;journalDigests:string[]}|undefined;try{
     let source=await decryptStaffSource(Buffer.concat(chunks).toString('utf8'),this.open(keyRow.credentialReference,id));
     if(process.env.INDEPENDENT_STAFF_JOURNAL_CATCHUP_TEST_ACCOUNT===u.accountId){
-     const {catchUpStaffSnapshot}=await import('./staffJournalCatchup');
+     const {catchUpStaffSnapshot}=await import('./staffJournalCatchup.js');
      const tag=this.journalTag(u);
      const result=await catchUpStaffSnapshot(source,u.accountId,{
       list:async page=>{const q=new URLSearchParams({q:`trashed = false and appProperties has { key='eleeveonJournal' and value='${tag}' }`,fields:'nextPageToken,incompleteSearch,files(id,appProperties)',pageSize:'100'});if(page)q.set('pageToken',page);return this.completeDriveListing<{files:{id:string;appProperties?:Record<string,string>}[];nextPageToken?:string}>(await this.google(token,'https://www.googleapis.com/drive/v3/files?'+q),100);},
