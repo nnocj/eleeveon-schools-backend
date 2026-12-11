@@ -10,6 +10,7 @@ import { requireCommercialOperator } from "./commercial-operator";
 import { ForbiddenException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 
+import { readConditionalFlexWindow, independentTrialWindow } from "./flex-access-policy";
 import { LicenseCryptoService } from "./license-crypto.service";
 import { LicensePolicyService } from "./license-policy.service";
 import type { ActivateLicenseDto } from "./dto/activate-license.dto";
@@ -36,8 +37,8 @@ export class LicenseActivationService {
   }
 
   async activateForOwner(licenseId: string, installationId: string, actor: AuthUser) {
-    if (!actor.memberships?.some(m => m.accountId === actor.accountId && m.active === true && m.status === 'active' && m.role === 'super_admin')) throw new ForbiddenException('Account owner required');
-    const license = await this.prisma.perpetualLicense.findFirst({where:{id:licenseId,accountId:actor.accountId,status:'active',deploymentMode:'offline_local',syncPolicy:'platform_only'}});
+    if (!actor.memberships?.some(m => m.accountId === actor.accountId && m.active === true && m.status === 'active' && ['super_admin','owner'].includes(m.role))) throw new ForbiddenException('Account owner required');
+    const license = await this.prisma.perpetualLicense.findFirst({where:{id:licenseId,accountId:actor.accountId,status:{in:['active','pending']},deploymentMode:'offline_local',syncPolicy:'platform_only'}});
     if (!license) throw new ForbiddenException('Independent license unavailable');
     return this.activateById(license.id, {deviceId:installationId,machineFingerprint:installationId,platform:'browser-pwa',deviceName:'Eleeveon Schools PWA',appVersion:'1'}, actor.accountId);
   }
@@ -58,14 +59,14 @@ export class LicenseActivationService {
           include: {
             plan: true,
             versionEntitlements: {
-              where: { status: "active" },
               orderBy: { grantedAt: "desc" },
             },
           },
         });
         if (!license) throw new NotFoundException("Perpetual licence not found.");
         if (expectedAccountId && license.accountId !== expectedAccountId) throw new ForbiddenException("Account mismatch");
-        if (license.status !== "active") {
+        if (license.acquisitionMode === "subscription") throw new ForbiddenException("Renewable subscription activation requires its dedicated lifecycle.");
+        if (license.revokedAt || license.suspendedAt || (license.acquisitionMode==="trial" ? !(expectedAccountId && independentTrialWindow(license,now)) : (license.status !== "active" && !(expectedAccountId && await readConditionalFlexWindow(tx,license,now))))) {
           throw new BadRequestException(`Licence is ${license.status}.`);
         }
 
@@ -81,7 +82,7 @@ export class LicenseActivationService {
         ]);
 
         // A revoked device cannot self-unrevoke just by retaining the licence key.
-        if (existingActivation?.status === "revoked" || existingDevice?.status === "revoked") {
+        if (existingActivation?.status === "revoked" || existingActivation?.revokedAt || existingDevice?.status === "revoked" || existingDevice?.revokedAt) {
           throw new ForbiddenException("This device was revoked; contact the licence administrator.");
         }
         // A device ID is not permission to silently change physical installation.
@@ -92,6 +93,11 @@ export class LicenseActivationService {
           throw new ConflictException("Device fingerprint differs from the registered installation.");
         }
 
+        if ((existingActivation && existingActivation.accountId !== license.accountId) ||
+            (existingDevice && existingDevice.accountId !== license.accountId)) throw new ForbiddenException("Device account mismatch.");
+        // Browser provisioning uses a separate certificate major-version gate. For raw-key
+        // clients that supply a version, validate before allocating a slot.
+        if (!expectedAccountId && dto.platform !== "browser-pwa" && dto.appVersion && !this.policy.versionAllowedForLicense(license,dto.appVersion,now)) throw new ForbiddenException("Application version is not licensed.");
         if (existingActivation?.status !== "active" &&
             license.activationLimit != null &&
             activeActivationCount >= license.activationLimit) {
@@ -191,6 +197,55 @@ export class LicenseActivationService {
     };
   }
 
+  /** Owner-only inventory. Never return raw keys, fingerprints, or activation tokens. */
+  async listOwnedDevices(actor: AuthUser) {
+    if (!actor?.accountId || actor.active === false || !actor.memberships?.some(m =>
+      m.accountId === actor.accountId && m.active === true && m.status === "active" &&
+      ["owner", "super_admin"].includes(m.role))) {
+      throw new ForbiddenException("Account owner required.");
+    }
+    const accountId = actor.accountId;
+    const licenses = await this.prisma.perpetualLicense.findMany({
+      where: { accountId, productCode: "eleeveon_schools" },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true, status: true, licenseEdition: true, entitledVersion: true,
+        deviceLimit: true, activationLimit: true,
+        devices: { where: { accountId }, orderBy: { firstSeenAt: "desc" }, select: {
+          deviceId: true, deviceName: true, platform: true, appVersion: true,
+          status: true, firstSeenAt: true, lastSeenAt: true, revokedAt: true,
+        } },
+        activations: { where: { accountId }, select: {
+          deviceId: true, deviceName: true, platform: true, appVersion: true,
+          status: true, activatedAt: true, lastCheckedAt: true, deactivatedAt: true, revokedAt: true,
+        } },
+      },
+    });
+    return { accountId, licenses: licenses.map(license => {
+      const ids = new Set([...license.devices.map(d => d.deviceId), ...license.activations.map(a => a.deviceId)]);
+      const devices = new Map(license.devices.map(d => [d.deviceId, d] as const));
+      const activations = new Map(license.activations.map(a => [a.deviceId, a] as const));
+      return {
+        id: license.id, status: license.status, edition: license.licenseEdition,
+        entitledVersion: license.entitledVersion, deviceLimit: license.deviceLimit,
+        activationLimit: license.activationLimit,
+        activeDevices: license.devices.filter(d => d.status === "active").length,
+        activeActivations: license.activations.filter(a => a.status === "active").length,
+        installations: [...ids].map(deviceId => {
+          const d = devices.get(deviceId); const a = activations.get(deviceId);
+          const revoked = Boolean(d?.revokedAt || a?.revokedAt || d?.status === "revoked" || a?.status === "revoked");
+          return { deviceId, name: d?.deviceName || a?.deviceName || null,
+            platform: d?.platform || a?.platform || null, appVersion: d?.appVersion || a?.appVersion || null,
+            deviceStatus: d?.status ?? null, activationStatus: a?.status ?? null,
+            firstSeenAt: d?.firstSeenAt ?? a?.activatedAt ?? null,
+            lastSeenAt: d?.lastSeenAt ?? a?.lastCheckedAt ?? null,
+            revoked, canRelease: Boolean(a && !revoked && (a.status === "active" || d?.status === "active")),
+          };
+        }),
+      };
+    }) };
+  }
+
   async deactivate(licenseId: string, deviceId: string, actor: AuthUser) {
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${`eleeveon-license:${licenseId}`}))`;
@@ -198,12 +253,23 @@ export class LicenseActivationService {
         where: { licenseId_deviceId: { licenseId, deviceId } },
       });
       if (!activation) throw new NotFoundException("Licence activation not found.");
-      if (activation.accountId !== actor.accountId) requireCommercialOperator(actor);
+      // A teacher or branch administrator must not release another user's device slot.
+      if (!actor || actor.active === false || activation.accountId !== actor.accountId ||
+          !actor.memberships?.some(m => m.accountId === activation.accountId && m.active === true && m.status === "active" && ["owner", "super_admin"].includes(m.role))) {
+        requireCommercialOperator(actor);
+      }
+
+      const releaseLicense = await tx.perpetualLicense.findUnique({where:{id:licenseId},select:{acquisitionMode:true}});
+      if(!releaseLicense || releaseLicense.acquisitionMode === "subscription") throw new ForbiddenException("Use dedicated renewable device release; writer and pending work must be verified.");
 
       const device = await tx.licenseDevice.findUnique({
         where: { licenseId_deviceId: { licenseId, deviceId } },
       });
       const now = new Date();
+      if (activation.status === "revoked" || activation.revokedAt || device?.status === "revoked" || device?.revokedAt) {
+        throw new ForbiddenException("Revoked devices cannot be deactivated or reactivated.");
+      }
+      if (device && device.accountId !== activation.accountId) throw new ForbiddenException("Device account mismatch.");
       if (activation.status !== "deactivated") {
         await tx.licenseActivation.update({
           where: { id: activation.id },
@@ -240,9 +306,6 @@ export class LicenseActivationService {
         include: {
           plan: true,
           versionEntitlements: {
-            where: {
-              status: "active",
-            },
             orderBy: {
               grantedAt: "desc",
             },

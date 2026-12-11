@@ -1,5 +1,8 @@
+import { readPurchasedFeatures, readSubscriptionFeatures } from "../billing/commercial-rules";
+import { configuredTrialSnapshot } from "../billing/commercial-trial";
 import { Injectable } from "@nestjs/common";
 import { acquisitionOf, chooseCommercialBase, deploymentModeOf, syncPolicyOf, updatePolicyOf, statusAt } from "../commercial/deployment-policy";
+import { flexAccessTestEnabled, readConditionalFlexWindow, independentTrialWindow } from "../licenses/flex-access-policy";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { EntitlementPolicyService } from "./entitlement-policy.service";
@@ -32,12 +35,32 @@ export class EntitlementResolverService {
       });
 
     if (!entitlement) return null;
+    // Renewable pilot access is not integrated into the ordinary runtime yet.
+    if (entitlement.source === "independent_subscription" || this.asObject(entitlement.metadata)?.configuredIndependentSubscriptionV1) return null;
 
+    const conditionalMarker = this.asObject(entitlement.sourceDetails)?.conditionalFlex === true;
+    const now = new Date();
+    let conditionalValid = true;
+    let effectiveValidUntil = entitlement.validUntil;
+    if (conditionalMarker) {
+      const license=entitlement.perpetualLicenseId ? await this.prisma.perpetualLicense.findFirst({where:{id:entitlement.perpetualLicenseId,accountId}}) : null;
+      const window=license ? await readConditionalFlexWindow(this.prisma,license,now) : null;
+      conditionalValid=!!window;
+      // Commercial eligibility lasts through the agreed payment deadline, not the
+      // short renewable browser certificate lease. Re-evaluate older cached leases
+      // against the ledger, but never promote a stored non-active entitlement.
+      if(window && entitlement.status === "active") effectiveValidUntil=window.paidThrough;
+    }
+    if(this.asObject(entitlement.sourceDetails)?.independentTrial===true) {
+      const license=entitlement.perpetualLicenseId ? await this.prisma.perpetualLicense.findFirst({where:{id:entitlement.perpetualLicenseId,accountId}}) : null;
+      conditionalValid=!!license && !!independentTrialWindow(license);
+    }
+    const storedStatus = statusAt({status: entitlement.status, validUntil: effectiveValidUntil, graceEndsAt: entitlement.graceEndsAt}, now);
     return {
       accountId,
       entitlementId: entitlement.id,
       source: this.asSource(entitlement.source),
-      status: statusAt({status: entitlement.status, validUntil: entitlement.validUntil, graceEndsAt: entitlement.graceEndsAt}),
+      status: conditionalValid || storedStatus === "suspended" || storedStatus === "cancelled" ? storedStatus : "expired",
       planId: entitlement.planId,
       subscriptionId: entitlement.subscriptionId,
       perpetualLicenseId:
@@ -56,7 +79,7 @@ export class EntitlementResolverService {
       ),
       entitledVersion: entitlement.entitledVersion,
       validFrom: entitlement.validFrom,
-      validUntil: entitlement.validUntil,
+      validUntil: effectiveValidUntil,
       graceEndsAt: entitlement.graceEndsAt,
       features: this.policy.normalizeFeatures(
         entitlement.featureFlags,
@@ -109,6 +132,7 @@ export class EntitlementResolverService {
         where: {
           accountId,
           status: "active",
+          acquisitionMode: { not: "trial" },
         },
         include: {
           plan: true,
@@ -172,11 +196,29 @@ export class EntitlementResolverService {
       }),
     ]);
 
-    const base = this.resolveBase(
-      subscription,
-      perpetualLicense,
-      now,
-    );
+    // Never rebuild renewable records through permanent or Cloud rules.
+    if (this.asObject(subscription?.metadata)?.configuredIndependentSubscriptionV1 || perpetualLicense?.acquisitionMode === "subscription" || current?.source === "independent_subscription" || this.asObject(current?.metadata)?.configuredIndependentSubscriptionV1) return null;
+
+    const pendingFlexCandidate = !perpetualLicense && (flexAccessTestEnabled() || this.asObject(current?.sourceDetails)?.conditionalFlex === true) ? await this.prisma.perpetualLicense.findFirst({where:{accountId,status:"pending",acquisitionMode:"installment"},include:{plan:true,versionEntitlements:{where:{status:"active"},orderBy:{grantedAt:"desc"},take:1}},orderBy:{createdAt:"desc"}}) : null;
+    const pendingFlex = this.asObject(this.asObject(pendingFlexCandidate?.metadata)?.configuredFlex)?.paystackMode === "test" ? pendingFlexCandidate : null;
+    const conditional = pendingFlex ? await readConditionalFlexWindow(this.prisma,pendingFlex,now) : null;
+    const trialCandidate=!perpetualLicense&&!pendingFlex&&!subscription && ((process.env.COMMERCIAL_INDEPENDENT_TRIAL_MODE==='test'&&process.env.PAYSTACK_MODE==='test')||this.asObject(current?.sourceDetails)?.independentTrial===true) ? await this.prisma.perpetualLicense.findFirst({where:{accountId,status:'pending',acquisitionMode:'trial'},include:{plan:true,versionEntitlements:{where:{status:'active'},take:1}},orderBy:{createdAt:'desc'}}) : null;
+    const pendingTrial=this.asObject(this.asObject(trialCandidate?.metadata)?.configuredIndependentTrialV1)?.mode==='test' ? trialCandidate : null;
+    const trialWindow=pendingTrial?independentTrialWindow(pendingTrial,now):null;
+    const base = this.resolveBase(subscription, perpetualLicense ?? pendingFlex ?? pendingTrial, now);
+    if(base&&pendingTrial&&base.perpetualLicenseId===pendingTrial.id){
+      base.source='trial';base.licenseModel='trial';base.status=trialWindow?'active':'expired';base.validUntil=trialWindow?.trialEndsAt??now;base.graceEndsAt=null;
+      base.features={...base.features,cloudBackup:false,identitySafety:false,apiAccess:false,webhooks:false};
+    }
+    if (base && pendingFlex && base.perpetualLicenseId===pendingFlex.id) {
+      // No permanent ownership is inferred from the pending record.
+      // Store the commercial payment deadline separately from the renewable offline lease.
+      base.validUntil=conditional?.paidThrough??now;
+      if(!conditional)base.status="expired";
+      base.graceEndsAt=null;
+      base.licenseModel="subscription";
+      base.features={...base.features,identitySafety:false,apiAccess:false,webhooks:false};
+    }
 
     if (!base) return null;
 
@@ -190,6 +232,8 @@ export class EntitlementResolverService {
     let validUntil = base.validUntil;
     const sourceDetails: JsonObject = {
       baseSource: base.source,
+      ...(pendingFlex && base.perpetualLicenseId===pendingFlex.id ? {conditionalFlex:true,edition:pendingFlex.licenseEdition,agreementId:conditional?.agreementId??null}:{}),
+      ...(pendingTrial && base.perpetualLicenseId===pendingTrial.id ? {independentTrial:true,edition:pendingTrial.licenseEdition}:{}),
       acquisitionModel: base.licenseModel,
       sourcePlanId: base.planId,
       selectedPerpetualLicenseId: base.perpetualLicenseId,
@@ -251,6 +295,14 @@ export class EntitlementResolverService {
         validUntil;
     }
 
+    const trialSnapshot = subscription && base.subscriptionId === subscription.id ? configuredTrialSnapshot(subscription) : null;
+    if(trialSnapshot) {
+      validUntil=base.validUntil; limits={...base.limits}; features={...base.features}; source=base.source;
+    }
+    if((pendingFlex && base.perpetualLicenseId===pendingFlex.id)||(pendingTrial && base.perpetualLicenseId===pendingTrial.id)) {
+      // Commercial overrides must never extend conditional ownership access or increase purchased limits.
+      validUntil=base.validUntil; limits={...base.limits}; features={...base.features}; source=base.source;
+    }
     const nextVersion =
       (current?.version ?? 0) + 1;
 
@@ -338,13 +390,14 @@ export class EntitlementResolverService {
     perpetualLicense: any,
     now: Date,
   ): EffectiveAccessSnapshot | null {
-    const subscriptionValidUntil = subscription?.status === "trial"
+    const configuredTrial = subscription ? configuredTrialSnapshot(subscription) : null;
+    const subscriptionValidUntil = configuredTrial?.endsAt ?? (subscription?.status === "trial"
       ? (subscription.trialEndsAt ?? subscription.currentPeriodEnd ?? null)
-      : (subscription?.currentPeriodEnd ?? null);
+      : (subscription?.currentPeriodEnd ?? null));
     const selected = chooseCommercialBase({
       subscriptionStatus: subscription?.status,
       subscriptionValidUntil,
-      subscriptionGraceEndsAt: subscription?.graceEndsAt,
+      subscriptionGraceEndsAt: configuredTrial ? null : subscription?.graceEndsAt,
       hasActivePerpetual: Boolean(perpetualLicense),
       at: now,
     });
@@ -355,7 +408,7 @@ export class EntitlementResolverService {
       return {
         accountId: subscription.accountId,
         source: acquisition === "trial" ? "trial" : "subscription",
-        status: statusAt({status: subscription.status, validUntil: subscriptionValidUntil, graceEndsAt: subscription.graceEndsAt}, now),
+        status: statusAt({status: subscription.status, validUntil: subscriptionValidUntil, graceEndsAt: configuredTrial ? null : subscription.graceEndsAt}, now),
         planId: plan.id,
         subscriptionId: subscription.id,
         perpetualLicenseId: null,
@@ -383,10 +436,14 @@ export class EntitlementResolverService {
           null,
         validUntil: subscriptionValidUntil,
         graceEndsAt:
-          subscription.graceEndsAt ?? null,
-        features: this.planFeatures(plan),
+          configuredTrial ? null : subscription.graceEndsAt ?? null,
+        features: (() => {
+          const purchased=readSubscriptionFeatures(subscription);
+          return purchased===undefined ? this.planFeatures(plan) : this.policy.normalizeFeatures(purchased);
+        })(),
         limits: (() => {
           const limits = this.planLimits(plan);
+          if(configuredTrial && configuredTrial.students!==null) limits.students=limits.students==null?configuredTrial.students:Math.min(limits.students,configuredTrial.students);
           const metadata = subscription.metadata && typeof subscription.metadata === "object" && !Array.isArray(subscription.metadata)
             ? subscription.metadata as Record<string, unknown> : {};
           const seats = Number(metadata.prepaidStudentLimit);
@@ -442,9 +499,10 @@ export class EntitlementResolverService {
                     86400000,
               )
             : null,
-        features: this.planFeatures(
-          perpetualLicense.plan,
-        ),
+        features: (() => {
+          const purchased = readPurchasedFeatures(perpetualLicense);
+          return purchased === undefined ? this.planFeatures(perpetualLicense.plan) : this.policy.normalizeFeatures(purchased);
+        })(),
         limits: {
           ...this.planLimits(
             perpetualLicense.plan,

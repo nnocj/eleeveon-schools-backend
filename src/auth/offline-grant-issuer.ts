@@ -16,6 +16,8 @@ export type OfflineGrantPayload = {
   installationId: string;
   permissionsRevision: string;
   issuedAt: string;
+  expiresAt?: string;
+  renewable?: { subscriptionId: string; periodId: string };
 };
 const base64url = (value: Buffer | string) => Buffer.from(value).toString('base64url');
 export function issueOfflineGrant(input: Omit<OfflineGrantPayload, 'typ' | 'grantId' | 'issuedAt'>, pem: string, keyId: string) {
@@ -26,6 +28,8 @@ export function issueOfflineGrant(input: Omit<OfflineGrantPayload, 'typ' | 'gran
   if (input.role === 'teacher' && (!input.teacherId || input.edition === 'independent_essentials')) {
     throw new Error('Teacher permission is not included in this edition or is missing teacher assignment');
   }
+  if (input.edition === 'cloud' && (!input.expiresAt || !Number.isFinite(Date.parse(input.expiresAt)) || Date.parse(input.expiresAt) <= Date.now() || Date.parse(input.expiresAt) > Date.now() + 30 * 86400000)) throw new Error('Invalid Cloud offline authorization lease');
+  if(input.renewable && (input.edition==='cloud'||!input.renewable.subscriptionId||!input.renewable.periodId||!input.expiresAt||!Number.isFinite(Date.parse(input.expiresAt))||Date.parse(input.expiresAt)<=Date.now()||Date.parse(input.expiresAt)>Date.now()+7*86400000))throw new Error('Invalid renewable membership lease');
   const payload: OfflineGrantPayload = { ...input, typ: 'eleeveon.offline-grant.v1', grantId: randomUUID(), issuedAt: new Date().toISOString() };
   const header = { alg: 'RS256', typ: 'JWT', kid: keyId };
   const body = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(payload))}`;

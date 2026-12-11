@@ -73,6 +73,8 @@ model Account {
   subscriptionChanges          SubscriptionChangeOrder[]
   subscriptionPeriods          SubscriptionPeriod[]
   records                      SyncRecord[]
+  packageMigrationCloudStage   PackageMigrationCloudStage?
+  packageMigrationSyncFence    PackageMigrationSyncFence?
   memberships                  UserMembership[]
   sessions                     UserSession[]
   webhooks                     Webhook[]
@@ -2634,3 +2636,26 @@ model IndependentClassTeacher {
 }
 
 
+
+// Inactive Cloud migration staging; never queried by operational sync.
+model PackageMigrationCloudStage {
+  accountId       String   @id
+  candidateDigest String
+  sourceBinding   String
+  contentDigest   String
+  records         Json
+  media           Json
+  createdAt       DateTime @default(now())
+  account         Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+// Short-lived migration fence for SyncRecord writes only.
+model PackageMigrationSyncFence {
+  accountId          String   @id
+  token              String?
+  ownerUserId        String?
+  entitlementId      String?
+  entitlementVersion Int?
+  expiresAt          DateTime?
+  account            Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}

@@ -3,7 +3,9 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Headers,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -63,6 +65,14 @@ export class PublicBillingController {
     return this.billingService.listPlans(false);
   }
 
+  @Get("commercial/catalogue")
+  @Header("Cache-Control", "no-store")
+  commercialCatalogue() { return this.billingService.publicCommercialCatalogue(); }
+
+  @Post("commercial/quote")
+  @Header("Cache-Control", "no-store")
+  commercialQuote(@Body() body: unknown) { return this.billingService.publicCommercialQuote(body); }
+
   @Get("plans/:id/quote")
   quote(@Param("id") id: string, @Query("students") students: string) {
     return this.billingService.publicStudentQuote(id, Number(students));
@@ -73,15 +83,15 @@ export class PublicBillingController {
    * Authenticity is verified in BillingService using x-paystack-signature.
    */
   @Post("webhooks/paystack")
+  @HttpCode(200)
   paystackWebhook(
     @Headers("x-paystack-signature")
     signature: string,
-    @Body()
-    body: any,
+    @Req() req: { rawBody?: Buffer },
   ) {
     return this.billingService.handlePaystackWebhook(
       signature,
-      body,
+      req.rawBody,
     );
   }
 }
@@ -122,12 +132,23 @@ export class BillingController {
    */
   @Get("plans/manage")
   managePlans(
+    @Req() req: any,
     @Query("includeInactive")
     includeInactive?: string,
   ) {
-    return this.billingService.listPlans(
-      includeInactive === "true",
+    return this.billingService.managePlans(
+      req.user, includeInactive === "true",
     );
+  }
+
+  @Post("plans/:id/commercial-publication")
+  commercialPublication(@Req() req: any, @Param("id") id: string, @Body() body: unknown) {
+    return this.billingService.setCommercialPublication(req.user,id,body);
+  }
+
+  @Post("plans/commercial-preview")
+  previewCommercialRules(@Req() req: any, @Body() body: unknown) {
+    return this.billingService.previewDraftCommercialRules(req.user, body);
   }
 
   @Post("plans")
@@ -216,6 +237,14 @@ export class BillingController {
   // =====================================================
   // SUBSCRIPTION QUOTES / CHANGE ORDERS
   // =====================================================
+
+  @Post("commercial/subscription-quote")
+  @Header("Cache-Control", "no-store")
+  createCommercialSubscription(@Req() req:any,@Body() body:unknown){return this.billingService.createCommercialSubscription(req.user,body);}
+
+  @Get("commercial/subscription-status")
+  @Header("Cache-Control", "no-store")
+  commercialSubscriptionStatus(@Req() req:any){return this.billingService.commercialSubscriptionStatus(req.user);}
 
   @Post("subscription-quotes")
   createSubscriptionQuote(

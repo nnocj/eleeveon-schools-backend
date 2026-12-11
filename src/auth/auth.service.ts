@@ -15,6 +15,8 @@ import type {
 import {
   normalizeRole,
 } from "../common/roles";
+import { configuredTrialData, configuredIndependentTrialData } from "../billing/commercial-trial";
+import { commercialMetadata, PUBLISHED_COMMERCIAL_KEY } from "../billing/commercial-rules";
 import { PrismaService } from "../prisma/prisma.service";
 import { EntitlementResolverService } from "../entitlements/entitlement-resolver.service";
 import {
@@ -180,6 +182,22 @@ export class AuthService {
               throw new BadRequestException("This package is not open for public registration.");
             }
           }
+          if (dto.commercialTrial !== undefined && (!selectedPlan || dto.commercialTrial?.planId !== selectedPlan.id)) {
+            throw new BadRequestException("A current published trial configuration is required.");
+          }
+          if (dto.commercialTrial !== undefined && selectedPlan) {
+            if (['independent_essentials','independent_multi_device'].includes(selectedPlan.deploymentMode)) {
+              let trial;
+              try { trial = configuredIndependentTrialData(selectedPlan,dto.commercialTrial,new Date()); }
+              catch(error) { throw new BadRequestException((error as Error).message); }
+              await tx.perpetualLicense.create({data:{accountId:account.id,...trial}});
+            } else {
+              let trial;
+              try { trial = configuredTrialData(selectedPlan, dto.commercialTrial, new Date()); }
+              catch(error) { throw new BadRequestException((error as Error).message); }
+              await tx.accountSubscription.create({data:{accountId:account.id,...trial}});
+            }
+          } else {
           const trialPlan = selectedPlan
             ? selectedPlan.licenseModel === "trial" ? selectedPlan : null
             : await tx.subscriptionPlan.findFirst({
@@ -188,6 +206,8 @@ export class AuthService {
               });
 
           if (trialPlan) {
+            // Published trials require an explicit version/capacity selection. A stale or withdrawn publication must not silently start a legacy trial.
+            if (commercialMetadata(trialPlan.metadata)[PUBLISHED_COMMERCIAL_KEY]) throw new BadRequestException("Select the published trial configuration on the website.");
             const now =
               new Date();
 
@@ -226,6 +246,8 @@ export class AuthService {
                   trialEndsAt,
               },
             });
+          }
+
           }
 
           const user =

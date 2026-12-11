@@ -16,6 +16,8 @@ import {
   SubscriptionSyncPolicyService,
 } from "./subscription-sync-policy.service";
 
+import { PackageMigrationController } from "./package-migration.controller";
+
 import { AdmissionNumberService } from "../admissions/admission-number.service";
 
 @Module({
@@ -24,6 +26,7 @@ import { AdmissionNumberService } from "../admissions/admission-number.service";
   ],
   controllers: [
     SyncController,
+    PackageMigrationController,
   ],
   providers: [
   SyncService,

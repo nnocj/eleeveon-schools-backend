@@ -1,3 +1,5 @@
+import { FeatureGuard } from "../entitlements/feature.guard";
+import { RequireFeature } from "../entitlements/decorators/require-feature.decorator";
 import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import { RolesGuard } from "../common/roles.guard";
@@ -23,6 +25,8 @@ export class PayrollController {
   }
 
   @Post("profiles")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("finance")
   createProfile(@Req() req: any, @Body() dto: CreatePayrollProfileDto) {
     return this.service.createProfile(req.user, dto);
   }
@@ -38,6 +42,8 @@ export class PayrollController {
   }
 
   @Post("runs")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("finance")
   createRun(@Req() req: any, @Body() dto: CreatePayrollRunDto) {
     return this.service.createRun(req.user, dto);
   }
@@ -53,6 +59,8 @@ export class PayrollController {
   }
 
   @Post("items")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("finance")
   createItem(@Req() req: any, @Body() dto: CreatePayrollItemDto) {
     return this.service.createItem(req.user, dto);
   }

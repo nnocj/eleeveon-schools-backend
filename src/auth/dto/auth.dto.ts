@@ -1,4 +1,4 @@
-import { IsEmail, IsOptional, IsString, MinLength } from "class-validator";
+import { IsEmail, IsObject, IsOptional, IsString, MinLength } from "class-validator";
 
 export class RegisterDto {
   @IsString()
@@ -23,6 +23,10 @@ export class RegisterDto {
   @IsOptional()
   @IsString()
   selectedPlanId?: string;
+
+  @IsOptional()
+  @IsObject()
+  commercialTrial?: Record<string, unknown>;
 
   @IsOptional()
   @IsString()

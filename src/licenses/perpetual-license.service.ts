@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { commercialMetadata } from "../billing/commercial-rules";
 
 import type { AuthUser } from "../common/auth-user";
 import { requireCommercialOperator } from "./commercial-operator";
@@ -222,23 +223,27 @@ export class PerpetualLicenseService {
     });
   }
 
+  private async reasonMetadata(tx: Prisma.TransactionClient, licenseId: string, key: "suspensionReason" | "revocationReason", reason?: string): Promise<Prisma.InputJsonObject | undefined> {
+    if (!reason) return undefined;
+    await tx.$queryRaw`SELECT "id" FROM "PerpetualLicense" WHERE "id" = ${licenseId} FOR UPDATE`;
+    const current = await tx.perpetualLicense.findUnique({ where: { id: licenseId }, select: { metadata: true } });
+    if (!current) throw new NotFoundException("License not found.");
+    return { ...commercialMetadata(current.metadata), [key]: reason } as Prisma.InputJsonObject;
+  }
+
   async suspend(
     licenseId: string,
     reason: string | undefined,
     actor: AuthUser,
   ) {
     requireCommercialOperator(actor);
-    const license =
-      await this.prisma.perpetualLicense.update({
+    const license = await this.prisma.$transaction(async (tx) => {
+      const metadata = await this.reasonMetadata(tx, licenseId, "suspensionReason", reason);
+      return tx.perpetualLicense.update({
         where: { id: licenseId },
-        data: {
-          status: "suspended",
-          suspendedAt: new Date(),
-          metadata: reason
-            ? { suspensionReason: reason }
-            : undefined,
-        },
+        data: { status: "suspended", suspendedAt: new Date(), metadata },
       });
+    });
 
     await this.entitlements.rebuild(
       license.accountId,
@@ -256,15 +261,14 @@ export class PerpetualLicenseService {
     const license =
       await this.prisma.$transaction(
         async (tx) => {
+          const metadata = await this.reasonMetadata(tx, licenseId, "revocationReason", reason);
           const updated =
             await tx.perpetualLicense.update({
               where: { id: licenseId },
               data: {
                 status: "revoked",
                 revokedAt: new Date(),
-                metadata: reason
-                  ? { revocationReason: reason }
-                  : undefined,
+                metadata,
               },
             });
 

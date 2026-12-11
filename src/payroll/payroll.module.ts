@@ -1,3 +1,4 @@
+import { EntitlementsModule } from "../entitlements/entitlements.module";
 import { Module } from "@nestjs/common";
 
 import { AuthModule } from "../auth/auth.module";
@@ -6,7 +7,7 @@ import { PayrollController } from "./payroll.controller";
 import { PayrollService } from "./payroll.service";
 
 @Module({
-  imports: [AuthModule, PaymentGatewayModule],
+  imports: [EntitlementsModule, AuthModule, PaymentGatewayModule],
   controllers: [PayrollController],
   providers: [PayrollService],
   exports: [PayrollService],

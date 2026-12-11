@@ -55,56 +55,42 @@ export class LicenseValidationService {
     let valid = true;
     let message = "Licence is valid.";
 
-    if (license.status === "suspended") {
+    if (license.status === "suspended" || license.suspendedAt) {
       result = "suspended";
       valid = false;
       message = "Licence is suspended.";
-    } else if (license.status === "revoked") {
+    } else if (license.status === "revoked" || license.revokedAt) {
       result = "revoked";
       valid = false;
       message = "Licence is revoked.";
+    } else if (license.status !== "active" || license.acquisitionMode === "trial" || license.acquisitionMode === "subscription") {
+      result = "activation_blocked";
+      valid = false;
+      message = "Permanent licence is not active.";
     } else if (!activation) {
       result = "activation_blocked";
       valid = false;
       message =
         "This device has not activated the licence.";
-    } else if (activation.status !== "active") {
+    } else if (activation.status !== "active" || activation.revokedAt || activation.deactivatedAt || activation.accountId !== license.accountId) {
       result = "activation_blocked";
       valid = false;
       message = `Activation is ${activation.status}.`;
-    } else if (!device || device.status !== "active") {
+    } else if (!device || device.status !== "active" || device.revokedAt || device.accountId !== license.accountId) {
       result = "device_blocked";
       valid = false;
       message =
         "This device is not active for the licence.";
     } else if (
-      activation.machineFingerprintHash &&
-      this.crypto.fingerprintHash(
-        dto.machineFingerprint,
-      ) !==
-        activation.machineFingerprintHash
+      (activation.machineFingerprintHash && this.crypto.fingerprintHash(dto.machineFingerprint) !== activation.machineFingerprintHash) ||
+      (device.machineFingerprintHash && this.crypto.fingerprintHash(dto.machineFingerprint) !== device.machineFingerprintHash)
     ) {
       result = "device_blocked";
       valid = false;
       message =
         "Device fingerprint does not match the activated device.";
     } else if (
-      !this.policy.versionAllowed({
-        appVersion: dto.appVersion,
-        entitledVersion:
-          license.entitledVersion,
-        licensedMajorVersion:
-          license.licensedMajorVersion,
-        minimumAppVersion:
-          license.versionEntitlements[0]
-            ?.minimumAppVersion ??
-          license.plan.minimumAppVersion,
-        maximumAppVersion:
-          license.versionEntitlements[0]
-            ?.maximumAppVersion ??
-          license.plan.maximumAppVersion,
-        updatePolicy: license.updatePolicy,
-      })
+      !this.policy.versionAllowedForLicense(license,dto.appVersion ?? activation.appVersion ?? device.appVersion ?? undefined,now)
     ) {
       result = "version_blocked";
       valid = false;

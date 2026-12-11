@@ -1,7 +1,9 @@
 import {
   Body,
+  BadRequestException,
   Controller,
   Get,
+  Header,
   Param,
   Post,
   Query,
@@ -40,6 +42,29 @@ export class LicensesController {
     return this.offlineCertificates.provisionBrowser(body?.installationId, request.user, this.activations);
   }
 
+  @UseGuards(JwtAuthGuard)
+  @Header("Cache-Control", "private, no-store")
+  @Post(":id/renewable-certificate")
+  renewSubscription(@Param("id") licenseId:string,@Body() body:{installationId:string},@Req() request:AuthRequest) {
+    return this.offlineCertificates.renewSubscription({licenseId,installationId:body?.installationId},request.user);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Header("Cache-Control", "private, no-store")
+  @Post(":id/renewable-reactivate")
+  reactivateRenewable(@Param("id") licenseId:string,@Body() body:{installationId:string;confirmReactivation?:boolean},@Req() request:AuthRequest) {
+    if(body?.confirmReactivation!==true)throw new BadRequestException('Explicit reactivation confirmation required');
+    return this.offlineCertificates.renewSubscription({licenseId,installationId:body.installationId},request.user,false,true);
+  }
+
+  /** Dedicated pilot activation; never routes through the permanent key flow. */
+  @UseGuards(JwtAuthGuard)
+  @Header("Cache-Control", "private, no-store")
+  @Post(":id/renewable-activate")
+  activateRenewable(@Param("id") licenseId:string,@Body() body:{installationId:string},@Req() request:AuthRequest) {
+    return this.offlineCertificates.renewSubscription({licenseId,installationId:body?.installationId},request.user,true);
+  }
+
   /** Issue only after a settled Paystack-backed permanent ownership and authorized device activation. */
   @UseGuards(JwtAuthGuard)
   @Post(":id/offline-certificate")
@@ -66,6 +91,13 @@ export class LicensesController {
   @Post("validate")
   validate(@Body() dto: ValidateLicenseDto) {
     return this.validation.validate(dto);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get("owned-devices")
+  @Header("Cache-Control", "private, no-store")
+  listOwnedDevices(@Req() request: AuthRequest) {
+    return this.activations.listOwnedDevices(request.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -140,6 +172,19 @@ export class LicensesController {
       request.user,
     );
   }
+
+  @UseGuards(JwtAuthGuard)
+  @Get("owned-upgrades")
+  @Header("Cache-Control", "private, no-store")
+  ownedUpgradeQuotes(@Req() request: AuthRequest) { return this.upgrades.ownedUpgradeQuotes(request.user); }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("owned-upgrades/:id/checkout")
+  startOwnedUpgrade(@Param("id") id: string, @Req() request: AuthRequest) { return this.upgrades.startOwnedUpgrade(request.user,id); }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("owned-upgrades/:id/verify")
+  verifyOwnedUpgrade(@Param("id") id: string, @Req() request: AuthRequest) { return this.upgrades.verifyOwnedUpgrade(request.user,id); }
 
   @UseGuards(JwtAuthGuard)
   @Post("upgrade-offers")

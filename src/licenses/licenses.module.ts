@@ -1,3 +1,4 @@
+import { RenewableSubscriptionCheckoutController } from "./renewable-subscription-checkout.controller";
 import { IndependentCheckoutService } from "./independent-checkout.service";
 import { IndependentCheckoutController } from "./independent-checkout.controller";
 import { Module } from "@nestjs/common";
@@ -15,7 +16,7 @@ import { PerpetualLicenseService } from "./perpetual-license.service";
 
 @Module({
   imports: [EntitlementsModule],
-  controllers: [LicensesController, IndependentCheckoutController],
+  controllers: [LicensesController, IndependentCheckoutController, RenewableSubscriptionCheckoutController],
   providers: [
     IndependentCheckoutService,
     LicenseCryptoService,

@@ -5,6 +5,7 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { parseStudentPricing, calculateStudentQuote } from "./student-pricing";
+import { commercialOrderSnapshot, commercialPeriodEnd, commercialMetadata, readCommercialPublication, paidPeriodFeatureSnapshot, hasFeatureBoundPublication } from "./commercial-rules";
 
 import { PrismaService } from "../prisma/prisma.service";
 import { EntitlementsService } from "../entitlements/entitlements.service";
@@ -50,6 +51,7 @@ export class SubscriptionChangeService {
     accountId: string,
     dto: CreateSubscriptionQuoteDto,
   ): Promise<SubscriptionQuote> {
+    if(process.env.PAYSTACK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_CHECKOUT_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_TEST_ACCOUNT===accountId)throw new BadRequestException("Use the dedicated renewable pilot checkout.");
     const toPlanId = this.resolvePlanId(dto);
 
     const privateOfferCode =
@@ -64,6 +66,11 @@ export class SubscriptionChangeService {
         include: { plan: true },
       });
 
+    const target=await this.prisma.subscriptionPlan.findUnique({where:{id:toPlanId}});
+    const publication=target && readCommercialPublication(target);
+    if(publication && publication.rules.some(r=>r.acquisition==="trial") && !publication.rules.some(r=>r.acquisition==="subscription"))throw new BadRequestException("Use the published trial registration or a paid subscription configuration.");
+    const configured=(target && hasFeatureBoundPublication(target)) || (publication && publication.rules.some(r=>r.acquisition==="subscription"));
+    if(commercialMetadata(subscription?.metadata).configuredIndependentSubscriptionV1 || commercialMetadata(subscription?.metadata).commercialSubscriptionVersion || (subscription?.status==="trial" && commercialMetadata(subscription.metadata).configuredTrialV1) || (configured && !(subscription?.planId===toPlanId && dto.changeType==="renewal")))throw new BadRequestException("Use the published subscription configurator for this change.");
     const pricing = await this.pricing.resolve({
       accountId,
       planId: toPlanId,
@@ -334,7 +341,7 @@ export class SubscriptionChangeService {
     if (["applied", "cancelled", "expired", "paid", "scheduled"].includes(order.status)) {
       throw new BadRequestException(`Subscription quotation cannot be cancelled in status ${order.status}.`);
     }
-    const studentPriced = parseStudentPricing(order.toPlan.metadata).mode !== "fixed";
+    const studentPriced = Boolean(commercialOrderSnapshot(order.calculation)) || parseStudentPricing(order.toPlan.metadata).mode !== "fixed";
     const cancelFailedPayment = studentPriced && order.status === "payment_pending" && verifiedTerminalFailure;
     if (studentPriced && order.status !== "quoted" && !cancelFailedPayment) {
       throw new BadRequestException("Payment has started. Verify its terminal failure with Paystack before cancellation.");
@@ -388,7 +395,7 @@ export class SubscriptionChangeService {
       where: { id: orderId }, include: { toPlan: true },
     });
     if (!order) throw new NotFoundException("Subscription change order not found.");
-    if (order.status === "applied") return order;
+    if (order.status === "applied") {if(commercialOrderSnapshot(order.calculation))await this.entitlements.rebuild(order.accountId);return order;}
     if (!["paid", "payment_pending", "scheduled"].includes(order.status)) {
       throw new BadRequestException(`Cannot activate an order in status ${order.status}.`);
     }
@@ -442,13 +449,14 @@ export class SubscriptionChangeService {
         throw new BadRequestException(`Order cannot be applied from status ${order.status}.`);
       }
 
+      const commercial=commercialOrderSnapshot(order.calculation);
       let pricing;
-      try { pricing = parseStudentPricing(order.toPlan.metadata); }
+      try { pricing = commercial ? {mode:"published"} : parseStudentPricing(order.toPlan.metadata); }
       catch { throw new BadRequestException("Destination plan pricing is invalid."); }
       if (order.status === "scheduled" && pricing.mode !== "fixed") {
         throw new BadRequestException("Student-priced scheduled changes are not supported.");
       }
-      if (pricing.mode !== "fixed") {
+      if (pricing.mode !== "fixed" && !commercial) {
         const checkoutMode = (process.env.STUDENT_PRICED_CHECKOUT_MODE || "off").trim().toLowerCase();
         const paystackMode = (process.env.PAYSTACK_MODE || (process.env.NODE_ENV === "production" ? "live" : "test")).trim().toLowerCase();
         if (!(checkoutMode === paystackMode && ["test", "live"].includes(checkoutMode))) {
@@ -477,6 +485,20 @@ export class SubscriptionChangeService {
         throw new BadRequestException("Student-priced plan cannot be activated without a paid transaction.");
       }
 
+      if(commercial){
+        const live=await tx.accountSubscription.findUnique({where:{accountId:order.accountId}});
+        if((live?.id??null)!==commercial.expectedSubscriptionId || (live?.entitlementVersion??null)!==commercial.expectedSubscriptionVersion || (live?.status??null)!==commercial.expectedSubscriptionStatus || (live?.planId??null)!==commercial.expectedPlanId || (live?.currentPeriodEnd?.toISOString()??null)!==commercial.expectedPeriodEnd)throw new BadRequestException("Paid subscription needs reconciliation: account subscription changed. Do not pay again.");
+        const p=order.toPlan, snap=commercialMetadata(commercial.planContext);
+        if(!["eleeveon_cloud","connected"].includes(p.deploymentMode)||p.licenseModel!=="subscription"||Object.entries(snap).some(([k,v])=>((p as unknown as Record<string,unknown>)[k]??null)!==v))throw new BadRequestException("Paid subscription needs reconciliation: package entitlement settings changed. Do not pay again.");
+        if(commercial.students!==null && (!Number.isSafeInteger(commercial.students)||Number(commercial.students)<1))throw new BadRequestException("Invalid purchased capacity.");
+        if(commercial.students===null && p.maxStudents!==null)throw new BadRequestException("Unlimited capacity no longer matches package.");
+        if(commercial.students!==null){const rows=await tx.syncRecord.findMany({where:{accountId:order.accountId,tableName:"students",isDeleted:false},select:{localId:true,payload:true}});const ids=new Set(rows.map(r=>String(commercialMetadata(r.payload).id||r.localId||"")));ids.delete("");if(ids.size>Number(commercial.students))throw new BadRequestException("Paid subscription needs reconciliation: enrollment now exceeds paid capacity. Do not pay again.");}
+        if(await tx.perpetualLicense.findFirst({where:{accountId:order.accountId,status:{in:["active","pending","suspended"]}}}))throw new BadRequestException("Independent licensing changed during checkout. Do not pay again.");
+        // Start the purchased period at verified activation, not the earlier quote timestamp.
+        const start=new Date(), end=commercialPeriodEnd(start,order.billingCycle);
+        await tx.subscriptionChangeOrder.update({where:{id:order.id},data:{effectiveAt:start,newPeriodStart:start,newPeriodEnd:end}});
+        order.newPeriodStart=start;order.newPeriodEnd=end;
+      }
       if (order.changeType === "upgrade" && pricing.mode !== "fixed") {
         const snap = order.calculation && typeof order.calculation === "object" && !Array.isArray(order.calculation)
           ? order.calculation as Record<string, unknown> : {};
@@ -494,6 +516,8 @@ export class SubscriptionChangeService {
           throw new BadRequestException("Paid upgrade needs manual reconciliation: the original allowance or subscription period has changed. Do not pay again.");
         }
       }
+      let paidFeatures:ReturnType<typeof paidPeriodFeatureSnapshot>;
+      if(commercial){try{paidFeatures=paidPeriodFeatureSnapshot(order,commercial);}catch(e){throw new BadRequestException((e as Error).message);}}
       // Atomic state claim and all subscription side effects share one tx.
       const claimed = await tx.subscriptionChangeOrder.updateMany({
         where: { id: order.id, status: order.status },
@@ -509,7 +533,7 @@ export class SubscriptionChangeService {
       // a browser-supplied quantity to update an entitlement before payment.
       const orderCalculation = order.calculation && typeof order.calculation === "object" && !Array.isArray(order.calculation)
         ? order.calculation as Record<string, unknown> : {};
-      const prepaid = pricing.mode !== "fixed";
+      const prepaid = commercial ? commercial.students!==null : pricing.mode !== "fixed";
       const paidSeats = Number(orderCalculation.prepaidStudentLimit ?? orderCalculation.studentCount);
       if (prepaid && (!Number.isSafeInteger(paidSeats) || paidSeats < 1)) {
         throw new BadRequestException("Paid prepaid-capacity order has no valid purchased student allowance.");
@@ -517,12 +541,16 @@ export class SubscriptionChangeService {
       const existingSubscription = await tx.accountSubscription.findUnique({
         where: { accountId: order.accountId }, select: { metadata: true },
       });
+      if(commercialMetadata(existingSubscription?.metadata).configuredIndependentSubscriptionV1)throw new BadRequestException("Dedicated renewable subscription settlement required.");
+      if(!commercial && commercialMetadata(existingSubscription?.metadata).commercialSubscriptionVersion)throw new BadRequestException("Legacy order cannot replace a configured subscription. Reconcile the payment; do not pay again.");
       const existingMeta = existingSubscription?.metadata && typeof existingSubscription.metadata === "object" && !Array.isArray(existingSubscription.metadata)
         ? existingSubscription.metadata as Record<string, unknown> : {};
-      const { prepaidStudentLimit: _oldLimit, prepaidPlanId: _oldPlan, prepaidSourceOrderId: _oldOrder, ...otherMetadata } = existingMeta;
-      const subscriptionMetadata = (prepaid
-        ? { ...otherMetadata, prepaidStudentLimit: paidSeats, prepaidPlanId: order.toPlanId, prepaidSourceOrderId: order.id }
-        : otherMetadata) as Prisma.InputJsonValue;
+      const { prepaidStudentLimit: _oldLimit, prepaidPlanId: _oldPlan, prepaidSourceOrderId: _oldOrder, commercialSubscriptionVersion: _oldCommercial, commercialSubscriptionStudents: _oldCommercialStudents, commercialSubscriptionFeaturesV1: _oldFeatures, ...otherMetadata } = existingMeta;
+      const subscriptionMetadata = { ...otherMetadata,
+        ...(prepaid ? {prepaidStudentLimit:paidSeats,prepaidPlanId:order.toPlanId,prepaidSourceOrderId:order.id}:{}),
+        ...(commercial ? {commercialSubscriptionVersion:commercial.version,commercialSubscriptionStudents:commercial.students}:{}),
+        ...(paidFeatures ? {commercialSubscriptionFeaturesV1:paidFeatures}:{}),
+      } as Prisma.InputJsonValue;
       const subscription = await tx.accountSubscription.upsert({
         where: { accountId: order.accountId },
         update: {
@@ -531,8 +559,9 @@ export class SubscriptionChangeService {
           status: "active",
           billingCycle: order.billingCycle,
           deploymentMode: "connected",
-          syncPolicy: "full",
-          updatePolicy: "continuous",
+          syncPolicy: commercial ? order.toPlan.syncPolicy : "full",
+          updatePolicy: commercial ? order.toPlan.updatePolicy : "continuous",
+          ...(commercial ? {graceEndsAt:null,cancelAtPeriodEnd:false,autoRenew:false}:{}),
           currentPeriodStart: order.newPeriodStart,
           currentPeriodEnd: order.newPeriodEnd,
           nextBillingDate: order.newPeriodEnd,
@@ -574,6 +603,7 @@ export class SubscriptionChangeService {
           discountAmount: order.discountAmount,
           status: "active",
           calculationVersion: order.calculationVersion,
+          ...(paidFeatures ? {metadata:{commercialSubscriptionFeaturesV1:paidFeatures} as Prisma.InputJsonValue}:{}),
         },
         update: {},
       });

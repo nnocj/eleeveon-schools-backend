@@ -61,6 +61,22 @@ export class AuthController {
     return this.offlineGrants.issue(req.user, body);
   }
   @UseGuards(JwtAuthGuard)
+  @Get('renewable-entry') renewableEntry(@Req() req: AuthenticatedRequest) {
+    return this.offlineGrants.renewableEntry(req.user);
+  }
+  @UseGuards(JwtAuthGuard)
+  @Post('renewable-workspace') renewableWorkspace(@Req() req: AuthenticatedRequest, @Body() body: { membershipId: string; installationId: string }) {
+    return this.offlineGrants.discoverRenewable(req.user, body);
+  }
+  @UseGuards(JwtAuthGuard)
+  @Post('renewable-offline-grant') renewableOfflineGrant(@Req() req: AuthenticatedRequest, @Body() body: { membershipId: string; licenseId: string; installationId: string }) {
+    return this.offlineGrants.issueRenewable(req.user, body);
+  }
+  @UseGuards(JwtAuthGuard)
+  @Post('cloud-offline-grants') cloudOfflineGrants(@Req() req: AuthenticatedRequest, @Body() body: { installationId: string }) {
+    return this.offlineGrants.issueCloud(req.user, body);
+  }
+  @UseGuards(JwtAuthGuard)
   @Get('deployment-context') deploymentContext(@Req() req: AuthenticatedRequest) { return this.authService.deploymentContext(req.user); }
   @UseGuards(JwtAuthGuard)
   @Get('me') me(@Req() req: AuthenticatedRequest) { return this.authService.me(req.user); }

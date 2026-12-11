@@ -1,3 +1,5 @@
+import { FeatureGuard } from "../entitlements/feature.guard";
+import { RequireFeature } from "../entitlements/decorators/require-feature.decorator";
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import { RolesGuard } from "../common/roles.guard";
@@ -69,6 +71,8 @@ export class FinanceController {
   }
 
   @Post("fee-invoices")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("finance")
   @Roles(...FINANCE_ROLES)
   createInvoice(@Req() req: any, @Body() dto: CreateStudentFeeInvoiceDto) {
     return this.service.createInvoice(req.user, dto);
@@ -99,6 +103,8 @@ export class FinanceController {
   }
 
   @Post("student-fees/payments/initiate")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("finance")
   @Roles(...STUDENT_PAYMENT_ROLES)
   initiateStudentFeePayment(@Req() req: any, @Body() dto: InitiateStudentFeePaymentDto) {
     return this.service.initiateStudentFeePayment(req.user, dto);

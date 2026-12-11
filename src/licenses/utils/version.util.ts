@@ -1,8 +1,14 @@
+/** Version policy uses numeric core versions, not arbitrary text coerced to zero. */
+export function isNumericAppVersion(value: unknown): value is string {
+  if (typeof value !== "string" || !/^v?\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/i.test(value.trim())) return false;
+  return value.trim().replace(/^v/i, "").split(/[-+]/)[0].split(".").every(part => Number.isSafeInteger(Number(part)));
+}
+
 function numericParts(version: string): number[] {
   const core = version
     .trim()
     .replace(/^v/i, "")
-    .split("-")[0];
+    .split(/[-+]/)[0];
 
   return core.split(".").map((part) => {
     const parsed = Number.parseInt(part, 10);

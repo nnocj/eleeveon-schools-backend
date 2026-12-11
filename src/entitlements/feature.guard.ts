@@ -8,6 +8,7 @@ import type { AuthUser } from "../common/auth-user";
 import { REQUIRE_FEATURE_KEY } from "./types/entitlement.constants";
 import type { EntitlementFeatureKey } from "./types/entitlement.types";
 import { EntitlementsService } from "./entitlements.service";
+import { featureWriteEnforced } from "./feature-write-policy";
 
 @Injectable()
 export class FeatureGuard implements CanActivate {
@@ -27,7 +28,7 @@ export class FeatureGuard implements CanActivate {
         context.getClass(),
       ]);
 
-    if (!feature) return true;
+    if (!feature || !featureWriteEnforced()) return true;
 
     const request = context
       .switchToHttp()

@@ -3,13 +3,16 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from "@nestjs/common";
 
 import * as crypto from "crypto";
 
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { trialRegistrationEligible } from "./commercial-trial";
 import { parseStudentPricing, calculateStudentQuote } from "./student-pricing";
+import { COMMERCIAL_RULES_KEY, validateCommercialMetadata, validateCommercialRules, previewCommercialRule, PUBLISHED_COMMERCIAL_KEY, stripPublishedCommercial, commercialMetadata, buildCommercialPublication, publicCommercialEntry, quotePublishedCommercial, commercialSubscriptionPayable, commercialOutrightPayable, configuredOutrightMode, commercialFlexPayable, configuredFlexMode, commercialOrderSnapshot, commercialPeriodEnd, readCommercialPublication, capturePurchasedFeatures, matchesPurchasedFeatures, hasFeatureBoundPublication } from "./commercial-rules";
 
 import { AuthUser } from "../common/auth-user";
 
@@ -115,31 +118,37 @@ export class BillingService {
     ).trim();
   }
 
-  private verifyPaystackSignature(signature: string, body: any) {
-    if (!signature) {
-      throw new BadRequestException(
-        "Missing Paystack webhook signature."
-      );
+  private verifyPaystackSignature(signature: string, rawBody: Buffer | undefined) {
+    if (typeof signature !== "string" || !/^[a-fA-F0-9]{128}$/.test(signature) || !Buffer.isBuffer(rawBody)) {
+      throw new BadRequestException("Missing or invalid Paystack webhook signature or raw body.");
     }
-
-    const secret = this.getPaystackSecretKey();
-
-    const hash = crypto
-      .createHmac("sha512", secret)
-      .update(JSON.stringify(body))
-      .digest("hex");
-
-    const left = Buffer.from(hash, "utf8");
-    const right = Buffer.from(signature, "utf8");
-
-    if (
-      left.length !== right.length ||
-      !crypto.timingSafeEqual(left, right)
-    ) {
-      throw new BadRequestException(
-        "Invalid Paystack webhook signature."
-      );
+    const expected = crypto.createHmac("sha512", this.getPaystackSecretKey()).update(rawBody).digest();
+    if (!crypto.timingSafeEqual(expected, Buffer.from(signature, "hex"))) {
+      throw new BadRequestException("Invalid Paystack webhook signature.");
     }
+  }
+
+  /** Do not treat a pending provider response, or a signed event alone, as settlement. */
+  private assertMatchingPaystackResult(
+    payment: { id: string; accountId: string; invoiceId: string | null; provider: string | null; providerReference: string | null; amount: number; currency: string },
+    reference: string,
+    result: { status: string; providerReference?: string; raw?: any },
+  ) {
+    const details = result.raw?.data;
+    const metadata = details?.metadata;
+    if (payment.provider !== "paystack" || payment.providerReference !== reference ||
+        result.providerReference !== reference || details?.reference !== reference ||
+        !Number.isSafeInteger(payment.amount) || payment.amount <= 0 ||
+        Number(details?.amount) !== payment.amount * 100 || details?.currency !== payment.currency ||
+        !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
+        metadata.accountId !== payment.accountId || metadata.paymentId !== payment.id ||
+        (metadata.invoiceId ?? null) !== payment.invoiceId || metadata.mode !== this.getPaystackMode()) {
+      throw new BadRequestException("Paystack payment does not match the original account, invoice, amount or environment. Reconcile the existing payment; do not pay again.");
+    }
+    if (result.status === "paid" && details.status !== "success") {
+      throw new BadRequestException("Paystack has not confirmed successful settlement.");
+    }
+    return details;
   }
 
   // =====================================================
@@ -321,6 +330,8 @@ export class BillingService {
       throw new NotFoundException("Payment not found.");
     }
 
+    if (payment.method === "independent_subscription" || commercialMetadata(payment.subscription?.metadata).configuredIndependentSubscriptionV1) throw new BadRequestException("Use dedicated renewable subscription settlement.");
+
     if (payment.changeOrder) {
       await this.prisma.appPayment.update({
         where: { id: payment.id },
@@ -353,6 +364,9 @@ export class BillingService {
         paidAt: payment.paidAt || new Date(),
       },
     });
+    if(commercialMetadata(payment.subscription?.metadata).commercialSubscriptionVersion) {
+      throw new BadRequestException("Legacy payment requires review; configured subscription must not be replaced. Do not pay again.");
+    }
 
     const activationDate = payment.paidAt || new Date();
     const billingCycle = this.normalizeBillingCycle(
@@ -423,7 +437,9 @@ export class BillingService {
     if (!existing) throw new NotFoundException("Payment not found.");
 
     // Validate settlement even on duplicate webhook and callback deliveries.
+    if((["independent_purchase","independent_flex","independent_upgrade","independent_subscription"].includes(existing.method??"")))throw new BadRequestException("Use Independent purchase verification.");
     const studentVerified = await this.verifyStudentPaymentSettlement(existing.id);
+    if(studentVerified && data?.providerReference && data.providerReference!==existing.providerReference)throw new BadRequestException("Settlement reference mismatch.");
     const verifiedAt = new Date();
     const paidAt = data?.paidAt ? new Date(data.paidAt) : verifiedAt;
     if (!Number.isFinite(paidAt.getTime())) throw new BadRequestException("Invalid settlement time.");
@@ -484,6 +500,7 @@ export class BillingService {
   ) {
     const existing = await this.prisma.appPayment.findUnique({ where: { id: paymentId } });
     if (!existing) throw new NotFoundException("Payment not found.");
+    if((["independent_purchase","independent_flex","independent_upgrade","independent_subscription"].includes(existing.method??"")))throw new BadRequestException("Use Independent purchase verification.");
     // Race-safe: a delayed failed webhook cannot overwrite a settled payment.
     await this.prisma.appPayment.updateMany({
       where: { id: paymentId, status: { not: "paid" } },
@@ -569,7 +586,128 @@ export class BillingService {
       where: includeInactive ? {} : { active: true },
       orderBy: [{ priceMonthly: "asc" }, { name: "asc" }],
     });
-    return includeInactive ? plans : plans.filter(plan => this.isPublicPlan(plan));
+    return includeInactive ? plans : plans.filter(plan => this.isPublicPlan(plan)).map(plan => {
+      if (!plan.metadata || typeof plan.metadata !== "object" || Array.isArray(plan.metadata)) return plan;
+      const { [COMMERCIAL_RULES_KEY]: _draftRules, [PUBLISHED_COMMERCIAL_KEY]: _publishedRules, publicCommercialConfigured: _untrustedMarker, ...metadata } = commercialMetadata(plan.metadata);
+      return { ...plan, metadata: { ...metadata, ...((publicCommercialEntry(plan)||hasFeatureBoundPublication(plan)) ? {publicCommercialConfigured: true} : {}) } };
+    });
+  }
+
+  async managePlans(actor: AuthUser, includeInactive: boolean) {
+    this.developerOnly(actor);
+    const plans = await this.listPlans(true);
+    return includeInactive ? plans : plans.filter(plan => plan.active);
+  }
+
+  previewDraftCommercialRules(actor: AuthUser, body: unknown) {
+    this.developerOnly(actor);
+    try {
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("Invalid preview request.");
+      const { context, rules, selection } = body as Record<string, any>;
+      if (!context || typeof context !== "object" || Array.isArray(context)) throw Error("Package context required.");
+      if (context.maxStudents !== null && (!Number.isSafeInteger(context.maxStudents) || context.maxStudents < 1 || context.maxStudents > 1000000)) throw Error("Invalid package student limit.");
+      return previewCommercialRule(validateCommercialRules(rules, context), selection);
+    } catch (error) { throw new BadRequestException((error as Error).message); }
+  }
+
+  async publicCommercialCatalogue() {
+    const plans = await this.prisma.subscriptionPlan.findMany({where:{active:true},orderBy:[{name:"asc"},{id:"asc"}]});
+    return {plans:plans.map(plan => publicCommercialEntry(plan)).filter(entry => entry !== null), checkoutEnabled:false};
+  }
+
+  async publicCommercialQuote(body: unknown) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new BadRequestException("Invalid quotation request.");
+    const id=(body as Record<string,unknown>).planId;
+    if(typeof id!=="string" || !id.trim() || id.length>128) throw new BadRequestException("Invalid package identity.");
+    const plan=await this.prisma.subscriptionPlan.findUnique({where:{id}});
+    if(!plan || !publicCommercialEntry(plan)) throw new NotFoundException("Public configuration not found.");
+    try { const q=quotePublishedCommercial(plan,body); return {...q,trialRegistrationEnabled:trialRegistrationEligible(plan,q),checkoutEnabled:(this.commercialCheckoutEnabled() && commercialSubscriptionPayable(plan,q)) || (!!configuredOutrightMode() && commercialOutrightPayable(plan,q)) || (!!configuredFlexMode() && commercialFlexPayable(plan,q))}; } catch(error) { throw new BadRequestException((error as Error).message); }
+  }
+
+  private commercialCheckoutEnabled() {
+    const mode=(process.env.COMMERCIAL_SUBSCRIPTION_CHECKOUT_MODE || "off").trim().toLowerCase();
+    if(!["test","live"].includes(mode)||mode!==this.getPaystackMode())return false;
+    try{this.getPaystackSecretKey();const url=new URL(this.getPaystackCallbackUrl());return url.protocol==="https:"&&!url.username&&!url.password;}catch{return false;}
+  }
+
+  private async assertCommercialOwner(actor: AuthUser) {
+    if (!actor?.accountId || !actor.id) throw new ForbiddenException("Sign in to your Owner account.");
+    const membership=await this.prisma.userMembership.findFirst({where:{accountId:actor.accountId,userId:actor.id,active:true,status:"active",role:{in:["owner","super_admin","school_owner","account_owner"]},user:{active:true}}});
+    if(!membership)throw new ForbiddenException("Only an active account Owner can purchase a subscription.");
+  }
+
+  private async hasConfiguredBilling(accountId:string) {
+    const sub=await this.prisma.accountSubscription.findUnique({where:{accountId},select:{metadata:true}});
+    if(commercialMetadata(sub?.metadata).commercialSubscriptionVersion || commercialMetadata(sub?.metadata).configuredIndependentSubscriptionV1)return true;
+    const orders=await this.prisma.subscriptionChangeOrder.findMany({where:{accountId,status:{in:["quoted","checkout_initializing","payment_pending","paid","scheduled"]}},select:{calculation:true,quoteExpiresAt:true,status:true}});
+    return orders.some(o=>commercialOrderSnapshot(o.calculation)&&(o.status!=="quoted"||o.quoteExpiresAt>new Date()));
+  }
+
+  private async assertLegacyBillingWrite(actor:AuthUser,accountId:string,links?:{subscriptionId?:string|null;invoiceId?:string|null;perpetualLicenseId?:string|null;method?:string;purchaseAgreementId?:string|null;licenseInstallmentId?:string|null}) {
+    assertSameAccountOrDeveloper(actor,accountId);
+    if(links?.purchaseAgreementId||links?.licenseInstallmentId)throw new BadRequestException("Use Flex payment recovery.");
+    if((["independent_purchase","independent_flex","independent_upgrade","independent_subscription"].includes(links?.method??"")))throw new BadRequestException("Use Independent purchase recovery for this payment.");
+    if(await this.hasConfiguredBilling(accountId))throw new BadRequestException("Use configured checkout recovery or Developer subscription management for this account.");
+    if(links?.subscriptionId){const sub=await this.prisma.accountSubscription.findUnique({where:{id:links.subscriptionId}});if(!sub||sub.accountId!==accountId)throw new ForbiddenException("Subscription account mismatch.");}
+    if(links?.invoiceId){const invoice=await this.prisma.invoice.findUnique({where:{id:links.invoiceId}});if(!invoice||invoice.accountId!==accountId)throw new ForbiddenException("Invoice account mismatch.");if(commercialMetadata(invoice.metadata).selfServiceUpgradeV1===true||invoice.purchaseAgreementId||invoice.licenseInstallmentId||await this.prisma.subscriptionChangeOrder.findFirst({where:{invoiceId:invoice.id}}))throw new BadRequestException("Quotation invoices are managed by checkout.");}
+    if(links?.perpetualLicenseId){const licence=await this.prisma.perpetualLicense.findUnique({where:{id:links.perpetualLicenseId}});if(!licence||licence.accountId!==accountId)throw new ForbiddenException("License account mismatch.");if((commercialMetadata(licence.metadata).configuredOutright||commercialMetadata(licence.metadata).configuredFlex))throw new BadRequestException("Configured license payments are managed by verified checkout.");}
+  }
+
+  async createCommercialSubscription(actor:AuthUser,body:unknown) {
+    await this.assertCommercialOwner(actor);
+    if(process.env.PAYSTACK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_CHECKOUT_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_TEST_ACCOUNT===actor.accountId)throw new BadRequestException("Use the dedicated renewable pilot checkout.");
+    if(!this.commercialCheckoutEnabled())throw new BadRequestException("Configured subscription checkout is not enabled.");
+    const q=await this.publicCommercialQuote(body);
+    if(!q.checkoutEnabled)throw new BadRequestException("This configuration is not payable through subscription checkout.");
+    return this.prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${actor.accountId}))::text AS "lockResult"`;
+      const plan=await tx.subscriptionPlan.findUnique({where:{id:q.planId}});
+      if(!plan)throw new BadRequestException("Package unavailable.");
+      let fresh;try{fresh=quotePublishedCommercial(plan,body);}catch(e){throw new BadRequestException((e as Error).message);}
+      if(!commercialSubscriptionPayable(plan,fresh)||fresh.amount!==q.amount)throw new BadRequestException("Quotation changed. Refresh before paying.");
+      const now=new Date();
+      if(await tx.appPayment.findFirst({where:{accountId:actor.accountId,method:"independent_purchase",status:{in:["pending","requires_customer_action","paid"]},perpetualLicenseId:null}}))throw new BadRequestException("Recover existing Independent purchase first.");
+      const sub=await tx.accountSubscription.findUnique({where:{accountId:actor.accountId}});
+      const previous=await tx.subscriptionChangeOrder.findFirst({where:{accountId:actor.accountId,status:{in:["checkout_initializing","payment_pending","paid","scheduled"]}},orderBy:{createdAt:"desc"}});
+      if(previous)throw new BadRequestException(`An existing checkout must be reconciled first: ${previous.id}`);
+      const existing=await tx.subscriptionChangeOrder.findFirst({where:{accountId:actor.accountId,status:"quoted",quoteExpiresAt:{gt:now}},orderBy:{createdAt:"desc"}});
+      if(existing){const snap=commercialOrderSnapshot(existing.calculation);if(snap && snap.version===q.version && snap.students===q.students && existing.toPlanId===q.planId && existing.billingCycle===q.period && existing.amountDue===q.amount)return existing;throw new BadRequestException(`Cancel or complete the existing quotation first: ${existing.id}`);}
+      if(commercialMetadata(sub?.metadata).configuredIndependentSubscriptionV1)throw new BadRequestException("Use dedicated renewable subscription renewal.");
+      if(sub && !["trial","expired","cancelled","active","grace"].includes(sub.status))throw new BadRequestException("Contact Eleeveon to resolve the existing subscription first.");
+      if(sub && sub.status!=="trial" && sub.currentPeriodEnd && sub.currentPeriodEnd>now)throw new BadRequestException("Your current paid period has not ended. Renew after expiry; mid-period changes are not enabled here.");
+      if(sub && sub.status!=="trial" && !sub.currentPeriodEnd && ["active","grace"].includes(sub.status))throw new BadRequestException("Contact Eleeveon before changing your existing access.");
+      if(await tx.perpetualLicense.findFirst({where:{accountId:actor.accountId,status:{in:["active","pending","suspended"]}}}))throw new BadRequestException("Existing Independent licensing requires a separate migration.");
+      if(await tx.accountPricingOverride.findFirst({where:{accountId:actor.accountId,active:true}}) || await tx.privateOfferAssignment.findFirst({where:{accountId:actor.accountId,status:{in:["assigned","active","redeemed"]}}}))throw new BadRequestException("Your account has a custom commercial arrangement. Use your existing billing contact.");
+      const seats=fresh.students;
+      if(seats!==null && (!Number.isSafeInteger(seats)||Number(seats)<1))throw new BadRequestException("Invalid student allowance.");
+      if(seats!==null){const rows=await tx.syncRecord.findMany({where:{accountId:actor.accountId,tableName:"students",isDeleted:false},select:{localId:true,payload:true}});const ids=new Set(rows.map(r=>String(commercialMetadata(r.payload).id||r.localId||"")));ids.delete("");if(ids.size>Number(seats))throw new BadRequestException(`Existing enrollment is ${ids.size}; select sufficient student places.`);}
+      const end=commercialPeriodEnd(now,q.period);
+      return tx.subscriptionChangeOrder.create({data:{accountId:actor.accountId,subscriptionId:sub?.id??null,fromPlanId:sub?.planId??null,toPlanId:plan.id,changeType:sub&&sub.status!=="trial"?"renewal":"new",billingCycle:q.period,effectiveMode:"immediate",effectiveAt:now,oldPeriodStart:sub?.currentPeriodStart??null,oldPeriodEnd:sub?.currentPeriodEnd??null,newPeriodStart:now,newPeriodEnd:end,currency:"GHS",baseAmount:q.amount,amountDue:q.amount,quoteExpiresAt:new Date(now.getTime()+30*60*1000),requestedByUserId:actor.id,calculation:{pricingSource:"published_commercial_v1",purchasedFeaturesV1:capturePurchasedFeatures(plan),version:q.version,students:seats,prepaidStudentLimit:seats,expectedSubscriptionId:sub?.id??null,expectedSubscriptionVersion:sub?.entitlementVersion??null,expectedSubscriptionStatus:sub?.status??null,expectedPlanId:sub?.planId??null,expectedPeriodEnd:sub?.currentPeriodEnd?.toISOString()??null,paystackMode:this.getPaystackMode(),planContext:commercialMetadata(plan.metadata)[PUBLISHED_COMMERCIAL_KEY] ? commercialMetadata(commercialMetadata(plan.metadata)[PUBLISHED_COMMERCIAL_KEY]).context as Prisma.InputJsonValue : {}}}});
+    },{timeout:15000});
+  }
+
+  async commercialSubscriptionStatus(actor:AuthUser) {
+    await this.assertCommercialOwner(actor);
+    const orders=await this.prisma.subscriptionChangeOrder.findMany({where:{accountId:actor.accountId,status:{in:["quoted","checkout_initializing","payment_pending","paid","scheduled"]}},orderBy:{createdAt:"desc"},take:30});
+    const order=orders.find(o=>commercialOrderSnapshot(o.calculation) && (o.status!=="quoted"||o.quoteExpiresAt>new Date()));
+    return {order:order??null};
+  }
+
+  async setCommercialPublication(actor: AuthUser, id: string, body: unknown) {
+    this.developerOnly(actor);
+    if(!body || typeof body!=="object" || Array.isArray(body)) throw new BadRequestException("Invalid publication request.");
+    const {publish, expectedUpdatedAt}=body as Record<string,unknown>;
+    if(typeof publish!=="boolean" || typeof expectedUpdatedAt!=="string") throw new BadRequestException("Publication action and saved package revision required.");
+    const plan=await this.prisma.subscriptionPlan.findUnique({where:{id}});
+    if(!plan) throw new NotFoundException("Package not found.");
+    if(plan.updatedAt.toISOString()!==expectedUpdatedAt) throw new BadRequestException("Package changed. Reload before publishing.");
+    const metadata=stripPublishedCommercial(plan.metadata);
+    try {
+      if(publish) metadata[PUBLISHED_COMMERCIAL_KEY]=buildCommercialPublication(plan,crypto.randomUUID(),new Date().toISOString());
+    } catch(error) { throw new BadRequestException((error as Error).message); }
+    const result=await this.prisma.subscriptionPlan.updateMany({where:{id,updatedAt:plan.updatedAt},data:{metadata:metadata as Prisma.InputJsonValue}});
+    if(result.count!==1) throw new BadRequestException("Package changed. Reload before publishing.");
+    return {published:publish};
   }
 
   async publicStudentQuote(planId: string, studentCount: number) {
@@ -593,7 +731,10 @@ export class BillingService {
       ...planFields
     } = dto;
 
-    try { parseStudentPricing(metadata); } catch (error) { throw new BadRequestException((error as Error).message); }
+    try {
+      parseStudentPricing(metadata);
+      validateCommercialMetadata(metadata, {deploymentMode: dto.deploymentMode ?? "eleeveon_cloud", licenseModel: dto.licenseModel ?? "subscription", maxStudents: dto.maxStudents ?? null, currency: dto.currency?.trim().toUpperCase() || "GHS"});
+    } catch (error) { throw new BadRequestException((error as Error).message); }
 
     const data: Prisma.SubscriptionPlanCreateInput = {
       ...planFields,
@@ -611,7 +752,7 @@ export class BillingService {
         : {}),
       ...(metadata !== undefined
         ? {
-            metadata: metadata as Prisma.InputJsonValue,
+            metadata: stripPublishedCommercial(metadata) as Prisma.InputJsonValue,
           }
         : {}),
     };
@@ -642,7 +783,11 @@ export class BillingService {
       ...planFields
     } = dto;
 
-    try { parseStudentPricing(metadata === undefined ? existing.metadata : metadata); } catch (error) { throw new BadRequestException((error as Error).message); }
+    try {
+      const effectiveMetadata = metadata === undefined ? existing.metadata : metadata;
+      parseStudentPricing(effectiveMetadata);
+      validateCommercialMetadata(effectiveMetadata, {deploymentMode: dto.deploymentMode ?? existing.deploymentMode, licenseModel: dto.licenseModel ?? existing.licenseModel, maxStudents: dto.maxStudents === undefined ? existing.maxStudents : dto.maxStudents, currency: dto.currency?.trim().toUpperCase() || existing.currency});
+    } catch (error) { throw new BadRequestException((error as Error).message); }
 
     const data: Prisma.SubscriptionPlanUpdateInput = {
       ...planFields,
@@ -668,13 +813,13 @@ export class BillingService {
         : {}),
       ...(metadata !== undefined
         ? {
-            metadata: metadata as Prisma.InputJsonValue,
+            metadata: { ...stripPublishedCommercial(metadata), ...(commercialMetadata(existing.metadata)[PUBLISHED_COMMERCIAL_KEY] === undefined ? {} : { [PUBLISHED_COMMERCIAL_KEY]: commercialMetadata(existing.metadata)[PUBLISHED_COMMERCIAL_KEY] }) } as Prisma.InputJsonValue,
           }
         : {}),
     };
 
     return this.prisma.subscriptionPlan.update({
-      where: { id },
+      where: { id, updatedAt: existing.updatedAt },
       data,
     });
   }
@@ -801,6 +946,8 @@ export class BillingService {
       throw new NotFoundException("Active plan not found.");
     }
 
+    if(await this.hasConfiguredBilling(actor.accountId))throw new BadRequestException("Use configured subscription checkout for this account.");
+    if(hasFeatureBoundPublication(plan)||readCommercialPublication(plan)?.rules.some(r=>r.acquisition==="subscription"||r.acquisition==="trial"))throw new BadRequestException("Use the published subscription configurator for this package.");
     // Do not charge fixed legacy amounts for a student-priced plan.
     // A verified, immutable server quote must be attached to checkout first.
     let pricing;
@@ -969,11 +1116,12 @@ export class BillingService {
     });
     if (!payment?.changeOrder) return false;
     const order = payment.changeOrder;
+    const commercial = commercialOrderSnapshot(order.calculation);
     let config;
-    try { config = parseStudentPricing(order.toPlan.metadata); }
+    try { config = commercial ? {mode:"published"} : parseStudentPricing(order.toPlan.metadata); }
     catch { throw new BadRequestException("Destination pricing is invalid."); }
     if (config.mode === "fixed") return false;
-    this.assertStudentCheckoutEnabled();
+    if(commercial){if(commercial.paystackMode!==this.getPaystackMode()||payment.providerReference!==payment.id)throw new BadRequestException("Configured settlement environment or reference mismatch.");}else this.assertStudentCheckoutEnabled();
     if (
       payment.provider !== "paystack" || !payment.providerReference ||
       payment.accountId !== order.accountId ||
@@ -997,7 +1145,7 @@ export class BillingService {
       metadata.accountId !== payment.accountId ||
       metadata.paymentId !== payment.id ||
       metadata.changeOrderId !== order.id ||
-      metadata.invoiceId !== payment.invoiceId
+      metadata.invoiceId !== payment.invoiceId || (commercial && metadata.mode !== commercial.paystackMode)
     ) throw new BadRequestException("Paystack settlement could not be matched to the original invoice and quote.");
     return true;
   }
@@ -1039,12 +1187,15 @@ export class BillingService {
   });
 }
 
-  getSubscriptionQuote(actor: AuthUser, id: string) {
-    return this.subscriptionChanges.getForAccount(actor.accountId, id);
+  async getSubscriptionQuote(actor: AuthUser, id: string) {
+    const order=await this.subscriptionChanges.getForAccount(actor.accountId,id);
+    if(commercialOrderSnapshot(order.calculation))await this.assertCommercialOwner(actor);
+    return order;
   }
 
   async cancelSubscriptionQuote(actor: AuthUser, id: string) {
     const order = await this.subscriptionChanges.getForAccount(actor.accountId, id);
+    if(commercialOrderSnapshot(order.calculation))await this.assertCommercialOwner(actor);
     if (order.status === "quoted") return this.subscriptionChanges.cancel(actor.accountId, id);
     if (order.status !== "payment_pending" || !order.payment ||
         order.payment.status !== "failed" || order.payment.provider !== "paystack" ||
@@ -1070,7 +1221,9 @@ export class BillingService {
   async recoverSubscriptionQuote(actor: AuthUser, id: string) {
     let order = await this.subscriptionChanges.getForAccount(actor.accountId, id);
     const payment = order.payment;
-    const studentPriced = parseStudentPricing(order.toPlan.metadata).mode !== "fixed";
+    const commercial = commercialOrderSnapshot(order.calculation);
+    if(commercial)await this.assertCommercialOwner(actor);
+    const studentPriced = Boolean(commercial) || parseStudentPricing(order.toPlan.metadata).mode !== "fixed";
     if (!studentPriced) {
       throw new BadRequestException("Recovery is only available for student-priced quotations.");
     }
@@ -1091,6 +1244,7 @@ export class BillingService {
     }
     const currentPayment = order.payment;
     const applied = order.status === "applied";
+    if(applied&&commercial)await this.subscriptionChanges.applyPaidChangeOrder(order.id,actor.id);
     const authorizationUrl = !applied && currentPayment?.status === "pending" &&
       typeof currentPayment.authorizationUrl === "string" &&
       /^https:\/\/[^\s]+$/i.test(currentPayment.authorizationUrl) &&
@@ -1120,7 +1274,9 @@ export class BillingService {
    */
   async reconcilePaidSubscriptionQuote(actor: AuthUser, id: string) {
     const order = await this.subscriptionChanges.getForAccount(actor.accountId, id);
+    if(commercialOrderSnapshot(order.calculation))await this.assertCommercialOwner(actor);
     if (order.status === "applied") {
+      if(commercialOrderSnapshot(order.calculation))await this.subscriptionChanges.applyPaidChangeOrder(order.id,actor.id);
       return { changeOrderId: id, status: "applied", applied: true, alreadyApplied: true };
     }
     if (!["paid", "payment_pending"].includes(order.status)) {
@@ -1156,11 +1312,24 @@ export class BillingService {
 
     const pricedPlan = order.toPlan;
     if (!pricedPlan) throw new BadRequestException("Quotation plan is missing.");
+    const commercial = commercialOrderSnapshot(order.calculation);
+    if(!commercial && await this.hasConfiguredBilling(actor.accountId))throw new BadRequestException("Use configured subscription checkout for this account.");
+    if(commercial){
+      await this.assertCommercialOwner(actor);
+      if(!this.commercialCheckoutEnabled() || commercial.paystackMode!==this.getPaystackMode())throw new BadRequestException("Configured checkout is disabled for this environment.");
+      if(!["momo","card","bank"].includes(dto.paymentMethod)||dto.provider!=="paystack")throw new BadRequestException("Choose verified Paystack checkout.");
+      if(Object.prototype.hasOwnProperty.call(commercial,'purchasedFeaturesV1')&&!matchesPurchasedFeatures(commercial.purchasedFeaturesV1,pricedPlan))throw new BadRequestException("Package features changed. Cancel the unpaid quotation and request a fresh quotation.");
+      let current;try{current=quotePublishedCommercial(pricedPlan,{planId:order.toPlanId,version:commercial.version,students:commercial.students,acquisition:"subscription",period:order.billingCycle});}catch(e){throw new BadRequestException((e as Error).message);}
+      if(!commercialSubscriptionPayable(pricedPlan,current)||current.amount!==order.amountDue)throw new BadRequestException("Published pricing changed. Request a fresh quotation.");
+      const live=await this.prisma.accountSubscription.findUnique({where:{accountId:order.accountId}});
+      if((live?.id??null)!==commercial.expectedSubscriptionId || (live?.entitlementVersion??null)!==commercial.expectedSubscriptionVersion || (live?.status??null)!==commercial.expectedSubscriptionStatus || (live?.planId??null)!==commercial.expectedPlanId || (live?.currentPeriodEnd?.toISOString()??null)!==commercial.expectedPeriodEnd)throw new BadRequestException("Subscription changed. Request a new quotation.");
+      if(commercial.students!==null){const rows=await this.prisma.syncRecord.findMany({where:{accountId:order.accountId,tableName:"students",isDeleted:false},select:{localId:true,payload:true}});const ids=new Set(rows.map(r=>String(commercialMetadata(r.payload).id||r.localId||"")));ids.delete("");if(ids.size>Number(commercial.students))throw new BadRequestException("Enrollment increased. Request a quotation with sufficient student places.");}
+    }
     let orderPricing;
-    try { orderPricing = parseStudentPricing(pricedPlan.metadata); }
+    try { orderPricing = commercial ? {mode:"published"} : parseStudentPricing(pricedPlan.metadata); }
     catch { throw new BadRequestException("Quotation plan pricing is invalid."); }
     const studentPriced = orderPricing.mode !== "fixed";
-    if (studentPriced) {
+    if (studentPriced && !commercial) {
       this.assertStudentCheckoutEnabled();
       if (this.normalizeProvider(dto.provider, this.normalizePaymentMethod(dto.paymentMethod)) !== "paystack") {
         throw new BadRequestException("Student-priced checkout requires verified Paystack payment.");
@@ -1340,6 +1509,7 @@ export class BillingService {
       },
     });
 
+    if(commercial && providerResponse.providerReference!==payment.id)throw new BadRequestException("Unexpected payment reference. Reconcile the existing checkout.");
     const refreshed = await this.prisma.appPayment.update({
       where: { id: payment.id },
       data: {
@@ -1374,23 +1544,24 @@ export class BillingService {
       );
     }
 
-    const result =
-      await this.paymentProviderService.verifyPayment(
-        provider,
-        reference
-      );
-
-    const payment = await this.prisma.appPayment.findFirst({
-      where: { providerReference: reference },
-    });
+    if (typeof reference !== "string" || !/^[A-Za-z0-9.=_-]{1,200}$/.test(reference)) throw new BadRequestException("Invalid payment reference.");
+    const matches=await this.prisma.appPayment.findMany({where:{providerReference:reference},include:{changeOrder:true},take:2});
+    if(matches.length>1)throw new BadRequestException("Ambiguous payment reference. Reconciliation required.");
+    const payment=matches[0];
 
     if (!payment) {
       throw new NotFoundException("Payment record not found.");
     }
 
     assertSameAccountOrDeveloper(actor, payment.accountId);
-
+    if((["independent_purchase","independent_flex","independent_upgrade","independent_subscription"].includes(payment.method??"")))throw new BadRequestException("Use Independent purchase recovery.");
+    const commercial=commercialOrderSnapshot(payment.changeOrder?.calculation);
+    if(commercial){await this.assertCommercialOwner(actor);if(provider!=="paystack"||payment.provider!=="paystack"||commercial.paystackMode!==this.getPaystackMode())throw new BadRequestException("Payment provider/environment mismatch.");}
+    if(payment.provider!==provider)throw new BadRequestException("Payment provider mismatch.");
+    const result=await this.paymentProviderService.verifyPayment(provider,reference);
+    if(provider==="paystack")this.assertMatchingPaystackResult(payment,reference,result);
     if (result.status === "paid") {
+      if(!["pending","requires_customer_action","failed","paid"].includes(payment.status))throw new BadRequestException("Payment status requires manual reconciliation. Do not pay again.");
       return this.markPaymentPaid(payment.id, {
         providerReference:
           result.providerReference || reference,
@@ -1401,7 +1572,7 @@ export class BillingService {
       });
     }
 
-    if (result.status === "failed") {
+    if (provider === "paystack" && result.status === "failed" && ["failed","abandoned"].includes(String(result.raw?.data?.status)) && ["pending","requires_customer_action","failed"].includes(payment.status)) {
       await this.markPaymentFailed(payment.id, {
         providerReference:
           result.providerReference || reference,
@@ -1419,77 +1590,51 @@ export class BillingService {
   // PAYSTACK WEBHOOK
   // =====================================================
 
-  async handlePaystackWebhook(signature: string, body: any) {
-    this.verifyPaystackSignature(signature, body);
-
-    const event = body?.event;
-    const data = body?.data;
-    const reference = data?.reference;
-
-    if (!event || !reference) {
-      return {
-        ok: true,
-        ignored: true,
-        reason: "Missing event or reference.",
-      };
-    }
-
-    const payment = await this.prisma.appPayment.findFirst({
-      where: { providerReference: reference },
-    });
-
-    if (!payment) {
-      return {
-        ok: true,
-        ignored: true,
-        reason: "Payment record not found locally.",
-      };
-    }
-
-    if (event === "charge.success") {
-      await this.markPaymentPaid(payment.id, {
-        providerReference: reference,
-        receiptNumber:
-          data?.receipt_number || payment.receiptNumber || undefined,
-        paidAt: data?.paid_at || new Date(),
-        note: payment.note || undefined,
-        raw: data,
-      });
-
-      return {
-        ok: true,
-        status: "paid",
-      };
-    }
-
-    if (event === "charge.dispute.create") {
-      // A dispute does not mean that a previously settled payment never
-      // occurred. Flag it for operator review without changing paid status.
-      await this.createBillingEvent({
-        accountId: payment.accountId,
-        type: "payment_dispute_review_required",
-        message: "Paystack dispute requires manual review.",
-        metadata: { paymentId: payment.id, providerReference: reference },
-      });
-      return { ok: true, status: "review_required" };
-    }
-
-    if (event === "charge.failed") {
-      if (payment.status === "paid") {
-        return { ok: true, status: "already_paid", ignored: true };
+  async handlePaystackWebhook(signature: string, rawBody: Buffer | undefined) {
+    this.verifyPaystackSignature(signature, rawBody);
+    let body: any;
+    try { body=JSON.parse(rawBody!.toString("utf8")); }
+    catch { throw new BadRequestException("Invalid Paystack webhook JSON."); }
+    const event=body?.event;
+    const reference=body?.data?.reference;
+    if (!["charge.success","charge.failed","charge.dispute.create"].includes(event)) return {ok:true,ignored:true};
+    if(typeof reference!=="string"||!/^[A-Za-z0-9.=_-]{1,200}$/.test(reference))throw new BadRequestException("Invalid Paystack reference.");
+    // Dedicated test-only webhook routing. Authenticate raw bytes first; use
+    // the original local reference even if initialization lost its response.
+    if(event==="charge.success"&&this.getPaystackMode()==="test"&&process.env.PAYSTACK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_CHECKOUT_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_WEBHOOK_MODE==="test"&&process.env.COMMERCIAL_RENEWABLE_SUBSCRIPTION_TEST_ACCOUNT){
+      try {
+        const { settleRenewableWebhook } = await import("../licenses/renewable-subscription-webhook");
+        const renewable=await settleRenewableWebhook(this.prisma,reference);
+        if(renewable)return renewable;
+      } catch {
+        // Non-2xx: provider may retry. Never expose raw provider or database errors.
+        throw new ServiceUnavailableException("Renewable payment reconciliation required; retain the original reference.");
       }
-      await this.markPaymentFailed(payment.id, {
-        providerReference: reference,
-        note: data?.gateway_response || "Paystack reported payment failure.",
-      });
-      return { ok: true, status: "failed" };
     }
-
-    return {
-      ok: true,
-      ignored: true,
-      event,
-    };
+    const matches=await this.prisma.appPayment.findMany({where:{providerReference:reference},take:2});
+    if(matches.length>1)throw new BadRequestException("Ambiguous payment reference. Reconciliation required.");
+    const payment=matches[0];
+    if(!payment)return {ok:true,ignored:true,reason:"Payment record not found locally."};
+    if(payment.provider!=="paystack")throw new BadRequestException("Payment provider mismatch.");
+    if(event==="charge.dispute.create"){
+      await this.createBillingEvent({accountId:payment.accountId,type:"payment_dispute_review_required",message:"Paystack dispute requires manual review.",metadata:{paymentId:payment.id,providerReference:reference}});
+      return {ok:true,status:"review_required"};
+    }
+    if(["independent_purchase","independent_flex","independent_upgrade","independent_subscription"].includes(payment.method??""))return {ok:true,status:"independent_verification_required"};
+    if(event==="charge.failed" && payment.status==="paid")return {ok:true,status:"already_paid",ignored:true};
+    const result=await this.paymentProviderService.verifyPayment("paystack",reference);
+    const details=this.assertMatchingPaystackResult(payment,reference,result);
+    if(event==="charge.success"){
+      if(result.status!=="paid"||details.status!=="success")throw new BadRequestException("Paystack has not confirmed successful settlement.");
+      if(!["pending","requires_customer_action","failed","paid"].includes(payment.status))throw new BadRequestException("Payment status requires manual reconciliation. Do not pay again.");
+      await this.markPaymentPaid(payment.id,{providerReference:reference,receiptNumber:result.receiptNumber||payment.receiptNumber||undefined,paidAt:result.paidAt||new Date(),note:payment.note||undefined,raw:result.raw});
+      return {ok:true,status:"paid"};
+    }
+    // The provider adapter labels all non-success states failed. Only terminal
+    // provider statuses may close a still-pending local transaction.
+    if(result.status!=="failed"||!["failed","abandoned"].includes(details.status)||!["pending","requires_customer_action","failed"].includes(payment.status))return {ok:true,ignored:true,status:"reconciliation_required"};
+    await this.markPaymentFailed(payment.id,{providerReference:reference,note:"Paystack confirmed terminal payment failure."});
+    return {ok:true,status:"failed"};
   }
 
   // =====================================================
@@ -1529,7 +1674,8 @@ export class BillingService {
       : null;
 
     if (payment) {
-      assertSameAccountOrDeveloper(actor, payment.accountId);
+      await this.assertLegacyBillingWrite(actor,payment.accountId,payment);
+      if(await this.prisma.subscriptionChangeOrder.findFirst({where:{paymentId:payment.id}}))throw new BadRequestException("Use the existing quotation recovery flow.");
 
       const updated = await this.prisma.appPayment.update({
         where: { id: payment.id },
@@ -1612,7 +1758,8 @@ export class BillingService {
       throw new NotFoundException("Invoice not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, invoice.accountId);
+    await this.assertLegacyBillingWrite(actor,invoice.accountId,{...invoice,invoiceId:invoice.id});
+    if(await this.prisma.subscriptionChangeOrder.findFirst({where:{invoiceId:invoice.id}}))throw new BadRequestException("Use the existing quotation recovery flow.");
 
     payment = await this.prisma.appPayment.create({
       data: {
@@ -1713,7 +1860,8 @@ export class BillingService {
       throw new NotFoundException("Payment not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, existing.accountId);
+    await this.assertLegacyBillingWrite(actor,existing.accountId,existing);
+    if(await this.prisma.subscriptionChangeOrder.findFirst({where:{paymentId:existing.id}}))throw new BadRequestException("Use verified checkout recovery for quotation payments.");
 
     return this.markPaymentPaid(existing.id, {
       providerReference:
@@ -1740,7 +1888,8 @@ export class BillingService {
       throw new NotFoundException("Payment not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, existing.accountId);
+    await this.assertLegacyBillingWrite(actor,existing.accountId,existing);
+    if(await this.prisma.subscriptionChangeOrder.findFirst({where:{paymentId:existing.id}}))throw new BadRequestException("Use verified checkout recovery for quotation payments.");
 
     return this.markPaymentFailed(existing.id, {
       providerReference:
@@ -1762,7 +1911,8 @@ export class BillingService {
       throw new NotFoundException("Payment not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, existing.accountId);
+    await this.assertLegacyBillingWrite(actor,existing.accountId,existing);
+    if(await this.prisma.subscriptionChangeOrder.findFirst({where:{paymentId:existing.id}}))throw new BadRequestException("Use verified checkout recovery for quotation payments.");
 
     return this.prisma.appPayment.update({
       where: { id },
@@ -1853,7 +2003,7 @@ export class BillingService {
   }
 
   async createInvoice(actor: AuthUser, dto: CreateInvoiceDto) {
-    assertSameAccountOrDeveloper(actor, dto.accountId);
+    await this.assertLegacyBillingWrite(actor,dto.accountId,dto);
 
     const total =
       Number(dto.subtotal || 0) -
@@ -1890,7 +2040,9 @@ export class BillingService {
       throw new NotFoundException("Invoice not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, existing.accountId);
+    await this.assertLegacyBillingWrite(actor,existing.accountId,{subscriptionId:existing.subscriptionId,invoiceId:existing.id});
+    if(dto.accountId!==undefined&&dto.accountId!==existing.accountId)throw new ForbiddenException("Cannot transfer invoice ownership.");
+    await this.assertLegacyBillingWrite(actor,existing.accountId,dto);
 
     return this.prisma.invoice.update({
       where: { id },
@@ -1915,7 +2067,7 @@ export class BillingService {
   }
 
   async createPayment(actor: AuthUser, dto: CreatePaymentDto) {
-    assertSameAccountOrDeveloper(actor, dto.accountId);
+    await this.assertLegacyBillingWrite(actor,dto.accountId,dto);
 
     return this.prisma.appPayment.create({
       data: { ...dto },
@@ -1935,7 +2087,10 @@ export class BillingService {
       throw new NotFoundException("Payment not found.");
     }
 
-    assertSameAccountOrDeveloper(actor, existing.accountId);
+    await this.assertLegacyBillingWrite(actor,existing.accountId,existing);
+    if(await this.prisma.subscriptionChangeOrder.findFirst({where:{paymentId:existing.id}}))throw new BadRequestException("Quotation payments are managed by checkout.");
+    if(dto.accountId!==undefined&&dto.accountId!==existing.accountId)throw new ForbiddenException("Cannot transfer payment ownership.");
+    await this.assertLegacyBillingWrite(actor,existing.accountId,dto);
 
     return this.prisma.appPayment.update({
       where: { id },

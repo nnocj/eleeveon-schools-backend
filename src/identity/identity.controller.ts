@@ -1,3 +1,5 @@
+import { FeatureGuard } from "../entitlements/feature.guard";
+import { RequireFeature } from "../entitlements/decorators/require-feature.decorator";
 import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import type { AuthRequest } from "../common/auth-user";
@@ -32,6 +34,8 @@ export class IdentityController {
   }
 
   @Post("card/issue")
+  @UseGuards(FeatureGuard)
+  @RequireFeature("identityCards")
   issue(@Req() req: AuthRequest, @Body() body: IdentityIssueDto) { return this.identity.issue(req.user, body); }
 
   @Post("card/revoke")

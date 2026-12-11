@@ -1,5 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
+import { commercialMetadata } from "./commercial-rules";
 import { EntitlementsService } from "../entitlements/entitlements.service";
 
 /**
@@ -20,6 +21,12 @@ export class SubscriptionReconciliationService {
       where: { accountId },
     });
     if (!subscription) return { accountId, status: "no_subscription", changed: false };
+
+    // Renewable periods are reconciled only by the dedicated verified settlement.
+    // Do not rebuild or grant legacy grace, even when the pilot is disabled.
+    if (commercialMetadata(subscription.metadata).configuredIndependentSubscriptionV1) {
+      return { accountId, status: subscription.status, changed: false, dedicatedLifecycle: true };
+    }
 
     const now = new Date();
     const previousStatus = subscription.status;
@@ -51,6 +58,7 @@ export class SubscriptionReconciliationService {
       where: {
         id: subscription.id,
         status: previousStatus,
+        updatedAt: subscription.updatedAt,
         ...(previousStatus === "trial"
           ? { trialEndsAt: { lte: now } }
           : { currentPeriodEnd: { lte: now } }),

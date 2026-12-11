@@ -1,3 +1,4 @@
+import { featureWriteEnforced, featureForSyncWrite, permitsFeatureWrite } from "../entitlements/feature-write-policy";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
@@ -233,6 +234,10 @@ export class SyncService {
       lastPushAt: new Date(),
     });
 
+    const enforceFeatureWrites = featureWriteEnforced();
+    // Only load a feature snapshot when a mapped write is encountered. Share
+    // the lookup within this request, never across accounts or requests.
+    let featureSnapshot: Promise<{accountId:string;status:unknown;validUntil?:Date|null;graceEndsAt?:Date|null;featureFlags:unknown} | null> | undefined;
     for (const record of dto.records || []) {
       try {
         const tableName = this.cleanTableName(record.tableName);
@@ -267,6 +272,18 @@ export class SyncService {
           accountId,
         );
 
+        if (enforceFeatureWrites) {
+          const feature = featureForSyncWrite(tableName, normalizedRecord.isDeleted);
+          if (feature) {
+            featureSnapshot ??= this.prisma.accountEntitlement.findUnique({
+              where: { accountId },
+              select: { accountId: true, status: true, validUntil: true, graceEndsAt: true, featureFlags: true },
+            });
+            if (!permitsFeatureWrite(await featureSnapshot, accountId, feature)) {
+              throw new ForbiddenException(`The ${feature} feature is not available for this account. Local changes require review before synchronization.`);
+            }
+          }
+        }
         const saved = await this.upsertRecord(normalizedRecord);
 
         results.push({
@@ -517,9 +534,12 @@ export class SyncService {
 
     const records: any[] = [];
     const quarantineRecords: any[] = [];
+    // Reuse the actor's tenant scope for this page, exactly as paginated
+    // workspace bootstrap does. Individual record integrity checks remain.
+    const pageScope = await this.actorTenantScope(actor);
     for (const record of page) {
       const integrity = await this.validateStoredPullRecord(
-        actor, record, accountId,
+        actor, record, accountId, pageScope,
       );
       // Invalid UUIDs must be quarantined rather than throwing and blocking
       // every later record. No unverified row is returned outside the scope.
@@ -532,6 +552,22 @@ export class SyncService {
       }
     }
 
+    await this.touchDevice({
+      accountId,
+      userId: actor.id,
+      deviceId: dto.deviceId,
+      lastPullAt: new Date(),
+    });
+
+    const latestScope = await this.actorTenantScope(actor);
+    const sameIds = (a: Set<string>, b: Set<string>) =>
+      a.size === b.size && [...a].every(id => b.has(id));
+    if (latestScope.accountId !== pageScope.accountId ||
+        latestScope.accountWide !== pageScope.accountWide ||
+        !sameIds(latestScope.schoolIds, pageScope.schoolIds) ||
+        !sameIds(latestScope.branchIds, pageScope.branchIds)) {
+      throw new ForbiddenException("Workspace membership changed during synchronization. Select your role again.");
+    }
     // Detect a revocation that happens while the page is being assembled.
     const stillActive = await this.prisma.userMembership.findFirst({
       where: {
@@ -550,12 +586,6 @@ export class SyncService {
       );
     }
 
-    await this.touchDevice({
-      accountId,
-      userId: actor.id,
-      deviceId: dto.deviceId,
-      lastPullAt: new Date(),
-    });
 
     return {
       records,
@@ -2768,7 +2798,7 @@ export class SyncService {
    * transaction, including this read, rather than racing against a cached
    * AccountUsageSnapshot. No changes to the quota snapshot are required here.
    *
-   * Rollout: STUDENT_QUOTA_ENFORCEMENT=observe (default) logs only;
+   * Rollout: STUDENT_QUOTA_ENFORCEMENT=observe (default) logs legacy overages; configured sales/trials enforce;
    *          STUDENT_QUOTA_ENFORCEMENT=enforce rejects over-limit additions.
    * This deliberately does not claim to guard other, unprovided write paths.
    */
@@ -2780,38 +2810,61 @@ export class SyncService {
     const mode = String(process.env.STUDENT_QUOTA_ENFORCEMENT || "observe").toLowerCase();
     if (mode === "off") return;
 
-    const entitlement = await tx.accountEntitlement.findUnique({
-      where: { accountId },
-      select: { status: true, validFrom: true, validUntil: true, graceEndsAt: true, maxStudents: true },
-    });
+    const [entitlement, subscription] = await Promise.all([
+      tx.accountEntitlement.findUnique({
+        where: { accountId },
+        select: { status: true, validFrom: true, validUntil: true, graceEndsAt: true, maxStudents: true, subscriptionId: true, planId: true },
+      }),
+      tx.accountSubscription.findUnique({
+        where: { accountId },
+        select: { id: true, planId: true, status: true, metadata: true, trialEndsAt: true, currentPeriodStart: true, currentPeriodEnd: true },
+      }),
+    ]);
     const now = new Date();
     const status = String(entitlement?.status || "missing").toLowerCase();
     const datedOut = Boolean(entitlement?.validUntil && entitlement.validUntil <= now);
     const notStarted = Boolean(entitlement?.validFrom && entitlement.validFrom > now);
-    const canAdmit = !!entitlement && !notStarted && !datedOut && (status === "active" || status === "trial");
+    let canAdmit = !!entitlement && !notStarted && !datedOut && (status === "active" || status === "trial");
+    let limit = entitlement?.maxStudents ?? null;
+    // New configured Cloud sales and trials have an account-specific allowance.
+    // Legacy accounts retain the observe/enforce rollout; a configured purchase
+    // must not silently become observe-only because the global default is observe.
+    const meta = subscription?.metadata as Record<string, unknown> | null | undefined;
+    const trial = meta?.configuredTrialV1 as Record<string, unknown> | undefined;
+    const configuredTrial = subscription?.status === "trial" && Boolean(trial);
+    const configuredPaid = Boolean(meta?.commercialSubscriptionVersion);
+    const configured = configuredTrial || configuredPaid;
+    if (configured && subscription) {
+      const selected = configuredTrial ? trial?.students : meta?.commercialSubscriptionStudents;
+      const trialEnd = configuredTrial ? Date.parse(String(trial?.endsAt ?? "")) : Infinity;
+      const currentEnd = subscription.currentPeriodEnd?.getTime() ?? NaN;
+      const expiry = Math.min(currentEnd, trialEnd, configuredTrial ? subscription.trialEndsAt?.getTime() ?? NaN : Infinity);
+      const selectedValid = selected === null || (typeof selected === "number" && Number.isSafeInteger(selected) && selected > 0);
+      canAdmit = canAdmit && selectedValid && Number.isFinite(expiry) && expiry > now.getTime() &&
+        (!subscription.currentPeriodStart || subscription.currentPeriodStart <= now) &&
+        (configuredTrial ? subscription.status === "trial" && trial?.planId === subscription.planId : subscription.status === "active") &&
+        entitlement?.subscriptionId === subscription.id && entitlement?.planId === subscription.planId;
+      if (typeof selected === "number" && selectedValid) limit = limit === null ? selected : Math.min(limit, selected);
+    }
 
-    // Count unique student identities, not duplicate device copies.
+    // Count unique permanent student identities, not duplicate device copies.
     const rows = await tx.syncRecord.findMany({
       where: { accountId, tableName: "students", isDeleted: false },
-      select: { localId: true, payload: true },
+      select: { localId: true },
     });
     const ids = new Set<string>();
     for (const row of rows) {
-      const p = (row.payload || {}) as Record<string, any>;
-      const id = this.cleanId(p.id || row.localId);
+      const id = this.cleanId(row.localId);
       if (id) ids.add(id);
     }
     const isNewIdentity = !ids.has(incomingStudentId);
-    const limit = entitlement?.maxStudents ?? null;
     const overLimit = isNewIdentity && limit !== null && ids.size >= limit;
     if (canAdmit && !overLimit) return;
 
     const reason = !canAdmit
       ? `Student admission requires a current active or trial entitlement (status: ${status}${datedOut ? ", expired" : ""}).`
       : `Student limit reached (${ids.size}/${limit}). Existing students may still be edited or exported.`;
-    if (mode === "enforce") throw new ConflictException(reason);
-    // Observe mode preserves access for existing schools while we test the
-    // enforcement rollout. The log contains no student personal information.
+    if (mode === "enforce" || configured) throw new ConflictException(reason);
     console.warn(`[student-quota][observe] account=${accountId} ${reason}`);
   }
 
