@@ -2672,6 +2672,7 @@ model SchoolsGoogleChallenge {
   browserHash String
   purpose     String
   expiresAt   DateTime
+
   @@index([expiresAt])
 }
 
@@ -2680,5 +2681,6 @@ model SchoolsGoogleLinkRate {
   key       String   @id
   attempts  Int
   expiresAt DateTime
+
   @@index([expiresAt])
 }
