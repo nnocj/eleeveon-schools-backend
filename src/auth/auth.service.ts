@@ -1,12 +1,15 @@
 import {
   BadRequestException,
+  ConflictException,
+  ServiceUnavailableException,
   Injectable,
   Logger,
   UnauthorizedException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
+import type { SchoolsGoogleProfile } from "./schools-google.service";
 import * as bcrypt from "bcryptjs";
 
 import type {
@@ -122,6 +125,89 @@ export class AuthService {
   }
 
   async register(dto: RegisterDto) {
+    return this.registerInternal(dto);
+  }
+
+  async registerWithGoogle(profile: SchoolsGoogleProfile, dto: { accountName: string; phone?: string; selectedBillingCycle?: string; selectedPlanId?: string; commercialTrial?: Record<string, unknown> }) {
+    if (dto.accountName.trim().length < 2)
+      throw new BadRequestException("Enter a school or business account name.");
+    if (!profile.emailAuthoritative)
+      throw new BadRequestException("Use a Gmail or Google Workspace address, or register with email and password.");
+    if (await this.prisma.schoolsGoogleIdentity.findUnique({ where: { subject: profile.subject } }))
+      throw new BadRequestException("This Google account is already registered. Use Google sign-in.");
+    if (await this.prisma.appUser.findFirst({ where: { email: { equals: profile.email, mode: "insensitive" } }, select: { id: true } }))
+      throw new BadRequestException("This email is already registered. Use your original sign-in method.");
+    return this.registerInternal({
+      accountName: dto.accountName, fullName: profile.fullName, email: profile.email,
+      password: randomBytes(32).toString("base64url"),
+      selectedPlanId: dto.selectedPlanId, commercialTrial: dto.commercialTrial,
+      phone: dto.phone, selectedBillingCycle: dto.selectedBillingCycle,
+    }, profile);
+  }
+
+  private requireGoogleLinkEnabled() {
+    if (process.env.SCHOOLS_GOOGLE_AUTH_ENABLED !== "true" ||
+        process.env.SCHOOLS_GOOGLE_LINK_ENABLED !== "true")
+      throw new ServiceUnavailableException("Google account linking is not enabled.");
+  }
+
+  async googleLinkStatus(actor: AuthenticatedSessionActor) {
+    this.requireGoogleLinkEnabled();
+    const user = await this.prisma.appUser.findFirst({
+      where: { id: actor.id, accountId: actor.accountId, active: true,
+        account: { status: "active" }, memberships: { some: { active: true, status: "active", accountId: actor.accountId } } },
+      select: { id: true, googleIdentity: { select: { createdAt: true } } },
+    });
+    if (!user) throw new UnauthorizedException("Your Schools account is no longer active.");
+    return { userId: user.id, linked: Boolean(user.googleIdentity), linkedAt: user.googleIdentity?.createdAt ?? null };
+  }
+
+  async linkGoogle(actor: AuthenticatedSessionActor, profile: SchoolsGoogleProfile, currentPassword: string) {
+    this.requireGoogleLinkEnabled();
+    if (!currentPassword || currentPassword.length > 1024)
+      throw new UnauthorizedException("Current Schools password is required.");
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const user = await tx.appUser.findFirst({
+          where: { id: actor.id, accountId: actor.accountId, active: true,
+            account: { status: "active" },
+            memberships: { some: { accountId: actor.accountId, active: true, status: "active" } } },
+          select: { id: true, passwordHash: true, lockedUntil: true },
+        });
+        if (!user || (user.lockedUntil && user.lockedUntil > new Date()) ||
+            !(await bcrypt.compare(currentPassword, user.passwordHash)))
+          throw new UnauthorizedException("Current Schools credentials could not be verified.");
+
+        // Both sides are authenticated. Never find or merge users by email.
+        const bySubject = await tx.schoolsGoogleIdentity.findUnique({ where: { subject: profile.subject } });
+        const byUser = await tx.schoolsGoogleIdentity.findUnique({ where: { userId: user.id } });
+        if (bySubject?.userId === user.id && byUser?.subject === profile.subject)
+          return { userId: user.id, linked: true, linkedAt: byUser.createdAt };
+        if (bySubject || byUser)
+          throw new ConflictException("This Google identity or Schools account is already linked. No link was changed.");
+        const link = await tx.schoolsGoogleIdentity.create({ data: { subject: profile.subject, userId: user.id } });
+        return { userId: user.id, linked: true, linkedAt: link.createdAt };
+      }, { isolationLevel: "Serializable" });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "P2002" || code === "P2034")
+        throw new ConflictException("Linking conflicted with another request. Start again; no account data was changed.");
+      throw error;
+    }
+  }
+
+  async loginWithGoogle(profile: SchoolsGoogleProfile) {
+    const identity = await this.prisma.schoolsGoogleIdentity.findUnique({ where: { subject: profile.subject } });
+    if (!identity)
+      throw new UnauthorizedException("No linked Schools account. Sign in with your original password and link Google in your profile, or register a new account.");
+    const user = await this.prisma.appUser.findUnique({ where: { id: identity.userId }, select: { lockedUntil: true } });
+    if (!user || (user.lockedUntil && user.lockedUntil > new Date()))
+      throw new UnauthorizedException("Google sign-in is unavailable for this account.");
+    // Reuse the current account, active-membership and session authorization checks.
+    return this.refreshForUser(identity.userId);
+  }
+
+  private async registerInternal(dto: RegisterDto, google?: SchoolsGoogleProfile) {
     const email =
       dto.email.toLowerCase().trim();
 
@@ -262,11 +348,18 @@ export class AuthService {
                   dto.phone?.trim() ||
                   null,
                 passwordHash,
+                ...(google ? { emailVerifiedAt: new Date() } : {}),
                 role:
                   "super_admin",
                 active: true,
               },
             });
+
+          if (google) {
+            await tx.schoolsGoogleIdentity.create({
+              data: { subject: google.subject, userId: user.id },
+            });
+          }
 
           const membership =
             await tx.userMembership.create({

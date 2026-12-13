@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 import { JwtModule } from "@nestjs/jwt";
 import { PassportModule } from "@nestjs/passport";
 
+import { SchoolsGoogleService } from "./schools-google.service";
 import { AuthController } from "./auth.controller";
 import { AuthService } from "./auth.service";
 import { DurableSessionService } from "./durable-session.service";
@@ -25,6 +26,7 @@ import { EntitlementsModule } from "../entitlements/entitlements.module";
 
   providers: [
     AuthService,
+    SchoolsGoogleService,
     DurableSessionService,
     OfflineGrantService,
     JwtStrategy,

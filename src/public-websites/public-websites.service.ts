@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { isSchoolSlug } from "./reserved-hosts";
 
 import { PrismaService } from "../prisma/prisma.service";
 
@@ -17,9 +18,6 @@ type AnyRow = Record<string, any>;
 
 const text = (value: unknown) =>
   String(value ?? "").trim();
-
-const slugPattern =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 @Injectable()
 export class PublicWebsitesService {
@@ -143,7 +141,7 @@ export class PublicWebsitesService {
   > {
     const slug = text(input).toLowerCase();
 
-    if (!slugPattern.test(slug)) {
+    if (!isSchoolSlug(slug)) {
       return null;
     }
 

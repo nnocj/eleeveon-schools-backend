@@ -112,6 +112,7 @@ model AppUser {
   UserAuthenticator      UserAuthenticator[]
   memberships            UserMembership[]
   UserRecoveryCode       UserRecoveryCode[]
+  googleIdentity         SchoolsGoogleIdentity?
   sessions               UserSession[]
   UserTrustedDevice      UserTrustedDevice[]
 
@@ -2656,4 +2657,28 @@ model PackageMigrationSyncFence {
   entitlementVersion Int?
   expiresAt          DateTime?
   account            Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+// Phase E: new Google-created Schools identities only. No existing-account linking.
+model SchoolsGoogleIdentity {
+  subject   String   @id
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  user      AppUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model SchoolsGoogleChallenge {
+  nonceHash   String   @id
+  browserHash String
+  purpose     String
+  expiresAt   DateTime
+  @@index([expiresAt])
+}
+
+// Per-user distributed rate limit for voluntary Google linking.
+model SchoolsGoogleLinkRate {
+  key       String   @id
+  attempts  Int
+  expiresAt DateTime
+  @@index([expiresAt])
 }

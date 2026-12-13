@@ -2,16 +2,18 @@ import { Body, Controller, Get, Post, Req, Res, UseGuards, UnauthorizedException
 import type { Request, Response } from 'express';
 import { AuthService, type AuthenticatedSessionActor } from './auth.service';
 import { DurableSessionService } from './durable-session.service';
-import { LoginDto, RegisterDto } from './dto/auth.dto';
+import { LoginDto, RegisterDto, GoogleChallengeDto, GoogleLoginDto, GoogleRegisterDto, GoogleLinkDto } from './dto/auth.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
+import { SchoolsGoogleService } from './schools-google.service';
 import { OfflineGrantService } from './offline-grant.service';
 
 type AuthenticatedRequest = Request & { user: AuthenticatedSessionActor };
 const COOKIE = 'eleeveon_refresh';
-function cookieValue(req: Request): string | undefined {
-  const match = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`));
+const GOOGLE_COOKIE = 'eleeveon_schools_google';
+function cookieValue(req: Request, name = COOKIE): string | undefined {
+  const match = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(`${name}=`));
   if (!match) return undefined;
-  try { return decodeURIComponent(match.slice(COOKIE.length + 1)); } catch { return undefined; }
+  try { return decodeURIComponent(match.slice(name.length + 1)); } catch { return undefined; }
 }
 function allowedOrigin(req: Request) {
   const origin = req.headers.origin;
@@ -27,7 +29,7 @@ function cookieOptions(req: Request) {
 }
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService, private readonly sessions: DurableSessionService, private readonly offlineGrants: OfflineGrantService) {}
+  constructor(private readonly authService: AuthService, private readonly sessions: DurableSessionService, private readonly offlineGrants: OfflineGrantService, private readonly google: SchoolsGoogleService) {}
   @Post('register') register(@Body() dto: RegisterDto) { return this.authService.register(dto); }
   @Post('login') async login(@Body() dto: LoginDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
@@ -39,6 +41,60 @@ export class AuthController {
     });
     res.cookie(COOKIE, secret, cookieOptions(req));
     return result;
+  }
+  @Post('google/challenge') async googleChallenge(@Body() dto: GoogleChallengeDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const { nonce, browser, clientId } = await this.google.challenge(dto.purpose);
+    res.cookie(GOOGLE_COOKIE, browser, { ...cookieOptions(req), maxAge: 5 * 60_000 });
+    return { nonce, clientId };
+  }
+  @Post('google/login') async googleLogin(@Body() dto: GoogleLoginDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const profile = await this.google.verify(dto.credential, cookieValue(req, GOOGLE_COOKIE), 'login');
+    res.clearCookie(GOOGLE_COOKIE, cookieOptions(req));
+    const result = await this.authService.loginWithGoogle(profile);
+    await this.issueGoogleSession(result, req, res);
+    return result;
+  }
+  @Post('google/register') async googleRegister(@Body() dto: GoogleRegisterDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const profile = await this.google.verify(dto.credential, cookieValue(req, GOOGLE_COOKIE), 'register');
+    res.clearCookie(GOOGLE_COOKIE, cookieOptions(req));
+    const result = await this.authService.registerWithGoogle(profile, dto);
+    await this.issueGoogleSession(result, req, res);
+    return result;
+  }
+  @UseGuards(JwtAuthGuard)
+  @Get('google/link/status') async googleLinkStatus(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
+    res.setHeader('Cache-Control', 'no-store');
+    return this.authService.googleLinkStatus(req.user);
+  }
+  @UseGuards(JwtAuthGuard)
+  @Post('google/link/challenge') async googleLinkChallenge(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const status = await this.authService.googleLinkStatus(req.user);
+    if (status.linked) throw new ForbiddenException('A Google identity is already linked.');
+    const { nonce, browser, clientId } = await this.google.linkChallenge(req.user.id, req.user.accountId);
+    res.cookie(GOOGLE_COOKIE, browser, { ...cookieOptions(req), maxAge: 5 * 60_000 });
+    return { nonce, clientId };
+  }
+  @UseGuards(JwtAuthGuard)
+  @Post('google/link') async googleLink(@Body() dto: GoogleLinkDto, @Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const profile = await this.google.verifyLink(dto.credential, cookieValue(req, GOOGLE_COOKIE), req.user.id, req.user.accountId);
+    res.clearCookie(GOOGLE_COOKIE, cookieOptions(req));
+    // No new session, account, membership, or offline grant is created here.
+    return this.authService.linkGoogle(req.user, profile, dto.currentPassword);
+  }
+  private async issueGoogleSession(result: { user: { id: string; accountId: string } }, req: Request, res: Response) {
+    const actor = result.user;
+    const secret = await this.sessions.issue(actor.accountId, actor.id, { userAgent: req.headers['user-agent'], ipAddress: req.ip });
+    res.cookie(COOKIE, secret, cookieOptions(req));
   }
   @Post('refresh') async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
