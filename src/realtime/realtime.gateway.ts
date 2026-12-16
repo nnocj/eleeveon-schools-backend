@@ -88,6 +88,18 @@ export class RealtimeGateway
       const deviceId =
         this.readDeviceId(client);
 
+      if (user.browserSessionExpiresAt) {
+        // JS timers are limited to ~24.8 days. Re-arm for longer sessions.
+        let timer: ReturnType<typeof setTimeout>;
+        const check = () => {
+          const remaining = user.browserSessionExpiresAt! - Date.now();
+          if (remaining <= 0) { client.disconnect(true); return; }
+          timer = setTimeout(check, Math.min(remaining, 2_147_000_000));
+          timer.unref?.();
+        };
+        client.once("disconnect", () => clearTimeout(timer));
+        check();
+      }
       client.data.user = user;
       client.data.accountId =
         user.accountId;

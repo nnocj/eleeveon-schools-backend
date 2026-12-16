@@ -40,7 +40,7 @@ export class OfflineGrantService {
     }
     if (!['active', 'trial', 'grace'].includes(status)) throw new ForbiddenException('Cloud entitlement is not active');
     const deadline = status === 'grace' ? graceEndsAt ?? validUntil : validUntil;
-    const expiresAt = new Date(Math.min(Date.now() + 30 * 86400000, deadline?.getTime() ?? Infinity));
+    const expiresAt = new Date(Math.min(Date.now() + 30 * 86400000, deadline?.getTime() ?? Infinity, actor.browserSessionExpiresAt ?? Infinity));
     if (!Number.isFinite(expiresAt.getTime()) || expiresAt.getTime() <= Date.now()) throw new ForbiddenException('Cloud entitlement has expired');
     // Query actual live membership rows, not role IDs submitted by the browser.
     const memberships = await this.prisma.userMembership.findMany({ where: {

@@ -84,6 +84,7 @@ export type AuthenticatedSessionActor = {
   membershipRevision: string;
   permissionsRevision: string;
   sessionRevision: string;
+  browserSessionExpiresAt?: number;
 };
 
 @Injectable()
@@ -581,7 +582,19 @@ export class AuthService {
     };
   }
 
-  /** Reissue access only after the caller has atomically rotated its refresh secret. */
+  /** Bind an internally issued JWT to the fixed browser session deadline. */
+  async bindBrowserSession<T extends { accessToken?: string }>(result: T, session: { expiresAt: Date; sessionId: string }) {
+    if (!result.accessToken) throw new UnauthorizedException('Missing access token');
+    const decoded = this.jwt.decode(result.accessToken) as Record<string, unknown> | null;
+    if (!decoded || typeof decoded !== 'object') throw new UnauthorizedException('Invalid access token');
+    const { iat, exp, ...payload } = decoded;
+    const browserSessionExpiresAt = session.expiresAt.getTime();
+    const expiresIn = Math.min(900, Math.floor(browserSessionExpiresAt / 1000) - Math.floor(Date.now() / 1000));
+    if (expiresIn <= 0) throw new UnauthorizedException('Browser session expired');
+    return { ...result, accessToken: await this.jwt.signAsync({ ...payload, browserSessionExpiresAt, sid: session.sessionId }, { secret: this.jwtSecret(), expiresIn }), browserSessionExpiresAt };
+  }
+
+  /** Reissue access only after the caller has validated its refresh session. */
   async refreshForUser(userId: string) {
     const user = await this.prisma.appUser.findUnique({
       where: { id: userId },

@@ -64,6 +64,8 @@ export type JwtPayload = {
   permissionsRevision?: string;
   sessionRevision?: string;
 
+  browserSessionExpiresAt?: number;
+  sid?: string;
   iat?: number;
   exp?: number;
 };
@@ -126,7 +128,10 @@ export class JwtStrategy
       );
     }
 
-    const [user, permissionsRevision] = await Promise.all([
+    if (payload.sid && (!Number.isFinite(payload.browserSessionExpiresAt) || payload.browserSessionExpiresAt! <= Date.now())) {
+      throw new UnauthorizedException('Browser session expired');
+    }
+    const [user, permissionsRevision, browserSession] = await Promise.all([
       this.prisma.appUser.findFirst({
         where: { id: userId, accountId: tokenAccountId, active: true },
         select: {
@@ -140,7 +145,9 @@ export class JwtStrategy
         },
       }),
       loadPermissionRevision(this.prisma, tokenAccountId),
+      payload.sid ? this.prisma.userSession.findFirst({ where: { id: payload.sid, userId, accountId: tokenAccountId, revokedAt: null, expiresAt: { gt: new Date() } }, select: { id: true } }) : Promise.resolve(null),
     ]);
+    if (payload.sid && !browserSession) throw new UnauthorizedException('Browser session revoked or expired');
 
     if (
       !user ||
@@ -388,6 +395,7 @@ export class JwtStrategy
       membershipRevision,
       permissionsRevision,
       sessionRevision,
+      browserSessionExpiresAt: payload.browserSessionExpiresAt,
     }, tokenAccountId);
   }
 

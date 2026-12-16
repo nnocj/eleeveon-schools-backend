@@ -30,17 +30,15 @@ function cookieOptions(req: Request) {
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService, private readonly sessions: DurableSessionService, private readonly offlineGrants: OfflineGrantService, private readonly google: SchoolsGoogleService) {}
-  @Post('register') register(@Body() dto: RegisterDto) { return this.authService.register(dto); }
+  @Post('register') async register(@Body() dto: RegisterDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    allowedOrigin(req);
+    const result = await this.authService.register(dto);
+    return this.issueBrowserSession(result, req, res);
+  }
   @Post('login') async login(@Body() dto: LoginDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
     const result = await this.authService.login(dto);
-    const actor = (result as any).user;
-    if (!actor?.id || !actor?.accountId) throw new UnauthorizedException('Invalid authenticated user');
-    const secret = await this.sessions.issue(actor.accountId, actor.id, {
-      userAgent: req.headers['user-agent'], ipAddress: req.ip,
-    });
-    res.cookie(COOKIE, secret, cookieOptions(req));
-    return result;
+    return this.issueBrowserSession(result, req, res);
   }
   @Post('google/challenge') async googleChallenge(@Body() dto: GoogleChallengeDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
@@ -55,8 +53,7 @@ export class AuthController {
     const profile = await this.google.verify(dto.credential, cookieValue(req, GOOGLE_COOKIE), 'login');
     res.clearCookie(GOOGLE_COOKIE, cookieOptions(req));
     const result = await this.authService.loginWithGoogle(profile);
-    await this.issueGoogleSession(result, req, res);
-    return result;
+    return this.issueBrowserSession(result, req, res);
   }
   @Post('google/register') async googleRegister(@Body() dto: GoogleRegisterDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
@@ -64,8 +61,7 @@ export class AuthController {
     const profile = await this.google.verify(dto.credential, cookieValue(req, GOOGLE_COOKIE), 'register');
     res.clearCookie(GOOGLE_COOKIE, cookieOptions(req));
     const result = await this.authService.registerWithGoogle(profile, dto);
-    await this.issueGoogleSession(result, req, res);
-    return result;
+    return this.issueBrowserSession(result, req, res);
   }
   @UseGuards(JwtAuthGuard)
   @Get('google/link/status') async googleLinkStatus(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
@@ -91,20 +87,24 @@ export class AuthController {
     // No new session, account, membership, or offline grant is created here.
     return this.authService.linkGoogle(req.user, profile, dto.currentPassword);
   }
-  private async issueGoogleSession(result: { user: { id: string; accountId: string } }, req: Request, res: Response) {
+  private async issueBrowserSession<T extends { user: { id: string; accountId: string }; accessToken?: string }>(result: T, req: Request, res: Response) {
     const actor = result.user;
-    const secret = await this.sessions.issue(actor.accountId, actor.id, { userAgent: req.headers['user-agent'], ipAddress: req.ip });
-    res.cookie(COOKIE, secret, cookieOptions(req));
+    if (!actor?.id || !actor?.accountId) throw new UnauthorizedException('Invalid authenticated user');
+    const session = await this.sessions.issue(actor.accountId, actor.id, { userAgent: req.headers['user-agent'], ipAddress: req.ip });
+    const bound = await this.authService.bindBrowserSession(result, session);
+    res.setHeader('Cache-Control', 'no-store');
+    res.cookie(COOKIE, session.refreshToken, { ...cookieOptions(req), expires: session.expiresAt });
+    return bound;
   }
   @Post('refresh') async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
     const secret = cookieValue(req);
     if (!secret) throw new UnauthorizedException('No refresh session');
-    const rotated = await this.sessions.rotate(secret);
-    // A changed membership or deactivated user must not be able to renew.
-    const result = await this.authService.refreshForUser(rotated.userId);
-    res.cookie(COOKIE, rotated.refreshToken, cookieOptions(req));
-    return result;
+    res.setHeader('Cache-Control', 'no-store');
+    const session = await this.sessions.validate(secret);
+    const result = await this.authService.refreshForUser(session.userId);
+    if (result.user.accountId !== session.accountId) throw new UnauthorizedException('Session account changed');
+    return this.authService.bindBrowserSession(result, session);
   }
   @Post('logout') async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     allowedOrigin(req);
