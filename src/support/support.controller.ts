@@ -17,7 +17,7 @@ const maxSize = Number(process.env.SUPPORT_MAX_FILE_SIZE_BYTES || 15 * 1024 * 10
 export class SupportController {
   constructor(private readonly support: SupportService, private readonly surveys: SupportSurveysService, private readonly live: SupportLiveService, private readonly links: SupportDeviceLinksService, private readonly backgrounds: SupportBackgroundsService) {}
   @Get("calls/config") callConfig(@Req() req:RequestWithUser){return this.live.iceConfig(req.user);}
-  @Post("conversations/:id/presence") heartbeat(@Req() req:RequestWithUser,@Param("id") id:string,@Body("activity") activity:string){return this.live.heartbeat(req.user,id,activity);}
+  @Post("conversations/:id/presence") heartbeat(@Req() req:RequestWithUser,@Param("id") id:string,@Body("activity") activity:string,@Body("includePresence") includePresence?:boolean){return this.live.heartbeat(req.user,id,activity,includePresence===true);}
   @Get("conversations/:id/presence") presence(@Req() req:RequestWithUser,@Param("id") id:string){return this.live.presence(req.user,id);}
   @Post("conversations/:id/call-signals") callSignal(@Req() req:RequestWithUser,@Param("id") id:string,@Body() body:Record<string,unknown>){return this.live.signal(req.user,id,body||{});}
   @Get("conversations/:id/call-signals") callSignals(@Req() req:RequestWithUser,@Param("id") id:string,@Query("since") since?:string){return this.live.signals(req.user,id,since);}

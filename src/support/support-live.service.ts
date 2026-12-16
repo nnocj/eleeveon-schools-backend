@@ -24,18 +24,21 @@ export class SupportLiveService {
   if(!userId||!accountId)throw new ForbiddenException("Sign in again.");
   return {userId,accountId};
  }
- async heartbeat(actor:AuthUser,id:string,activity:string){
+ async heartbeat(actor:AuthUser,id:string,activity:string,includePresence=false){
   this.prune();
   const a=await this.access(actor,id);
   const accepted=["online","typing","recording"].includes(activity)?activity:"online";
   await this.prisma.eleeveonSupportPresence.upsert({where:{feedbackId_userId:{feedbackId:id,userId:a.userId}},
    update:{activity:accepted,expiresAt:new Date(Date.now()+15000)},
    create:{feedbackId:id,userId:a.userId,accountId:a.accountId,activity:accepted,expiresAt:new Date(Date.now()+15000)}});
-  return {ok:true};
+  return includePresence ? {ok:true,...await this.readPresence(id,a.userId)} : {ok:true};
  }
  async presence(actor:AuthUser,id:string){
   const a=await this.access(actor,id);
-  const rows=await this.prisma.eleeveonSupportPresence.findMany({where:{feedbackId:id,expiresAt:{gt:new Date()},userId:{not:a.userId}},select:{userId:true,activity:true,updatedAt:true},take:100});
+  return this.readPresence(id,a.userId);
+ }
+ private async readPresence(id:string,userId:string){
+  const rows=await this.prisma.eleeveonSupportPresence.findMany({where:{feedbackId:id,expiresAt:{gt:new Date()},userId:{not:userId}},select:{userId:true,activity:true,updatedAt:true},take:100});
   return {people:rows,online:rows.length>0};
  }
  async signal(actor:AuthUser,id:string,input:Record<string,unknown>){

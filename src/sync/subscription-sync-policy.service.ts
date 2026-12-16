@@ -108,81 +108,28 @@ export class SubscriptionSyncPolicyService {
       });
     }
 
-    const entitlement =
-      await this.prisma.accountEntitlement.findUnique({
-        where: { accountId },
-        select: {
-          syncPolicy: true,
-          deploymentMode: true,
-          status: true,
-          version: true,
-        },
-      });
-
-    if (entitlement) {
-      const configuredPolicy =
-        this.normalizeConfiguredPolicy(
-          entitlement.syncPolicy,
-        );
-
-      const status = String(
-        entitlement.status || "active",
-      ).toLowerCase();
-
-      const effectivePolicy =
-        this.isReadOnlyStatus(status)
-          ? "read_only"
-          : configuredPolicy;
-
+    // One statement, one current database snapshot. Never cache commercial
+    // rights across requests: package changes and suspension remain authoritative.
+    const [snapshot] = await this.prisma.$queryRaw<Array<{
+      syncPolicy: string; deploymentMode: string; status: string;
+      version: number; source: "entitlement" | "subscription";
+    }>>`
+      SELECT e."syncPolicy", e."deploymentMode", e."status", e."version", 'entitlement' AS source
+      FROM public."AccountEntitlement" e WHERE e."accountId" = ${accountId}
+      UNION ALL
+      SELECT s."syncPolicy", s."deploymentMode", s."status", s."entitlementVersion" AS version, 'subscription' AS source
+      FROM public."AccountSubscription" s WHERE s."accountId" = ${accountId}
+        AND NOT EXISTS (SELECT 1 FROM public."AccountEntitlement" e WHERE e."accountId" = ${accountId})
+    `;
+    if (snapshot) {
+      const configuredPolicy = this.normalizeConfiguredPolicy(snapshot.syncPolicy);
+      const status = String(snapshot.status || "active").toLowerCase();
       return this.build({
         accountId,
-        policy: effectivePolicy,
+        policy: this.isReadOnlyStatus(status) ? "read_only" : configuredPolicy,
         configuredPolicy,
-        deploymentMode:
-          this.normalizeDeploymentMode(
-            entitlement.deploymentMode,
-          ),
-        status,
-        source: "entitlement",
-        entitlementVersion:
-          entitlement.version,
-      });
-    }
-
-    const subscription =
-      await this.prisma.accountSubscription.findUnique({
-        where: { accountId },
-        select: {
-          syncPolicy: true,
-          deploymentMode: true,
-          status: true,
-          entitlementVersion: true,
-        },
-      });
-
-    if (subscription) {
-      const configuredPolicy =
-        this.normalizeConfiguredPolicy(
-          subscription.syncPolicy,
-        );
-      const status = String(
-        subscription.status || "active",
-      ).toLowerCase();
-
-      return this.build({
-        accountId,
-        policy: this.isReadOnlyStatus(status)
-          ? "read_only"
-          : configuredPolicy,
-        configuredPolicy,
-        deploymentMode:
-          this.normalizeDeploymentMode(
-            subscription.deploymentMode,
-          ),
-        status,
-        source: "subscription",
-        entitlementVersion:
-          subscription.entitlementVersion,
+        deploymentMode: this.normalizeDeploymentMode(snapshot.deploymentMode),
+        status, source: snapshot.source, entitlementVersion: snapshot.version,
       });
     }
 

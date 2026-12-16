@@ -27,6 +27,8 @@ import {
   RegisterDto,
 } from "./dto/auth.dto";
 
+import { SESSION_USER_SELECT, SESSION_MEMBERSHIP_SELECT, loadPermissionRevision } from "./authorization-revision";
+
 export type LightweightMembership = {
   id: string;
   accountId: string;
@@ -419,8 +421,8 @@ export class AuthService {
       );
     }
 
-    const permissionRows =
-      await this.loadPermissionRevisionRows(
+    const permissionsRevision =
+      await loadPermissionRevision(this.prisma, 
         result.account.id,
       );
 
@@ -432,7 +434,7 @@ export class AuthService {
         memberships:
           result.memberships,
       },
-      permissionRows,
+      permissionsRevision,
       true,
     );
   }
@@ -444,9 +446,11 @@ export class AuthService {
     const user =
       await this.prisma.appUser.findUnique({
         where: { email },
-        include: {
-          account: true,
+        select: {
+          ...SESSION_USER_SELECT,
+          passwordHash: true,
           memberships: {
+            select: SESSION_MEMBERSHIP_SELECT,
             where: {
               active: true,
               status: "active",
@@ -499,9 +503,9 @@ export class AuthService {
       new Date();
 
     const [
-      permissionRows,
+      permissionsRevision,
     ] = await Promise.all([
-      this.loadPermissionRevisionRows(
+      loadPermissionRevision(this.prisma, 
         user.accountId,
       ),
 
@@ -523,7 +527,7 @@ export class AuthService {
         ...user,
         lastLoginAt,
       },
-      permissionRows,
+      permissionsRevision,
       true,
     );
   }
@@ -581,11 +585,11 @@ export class AuthService {
   async refreshForUser(userId: string) {
     const user = await this.prisma.appUser.findUnique({
       where: { id: userId },
-      include: { account: true, memberships: { where: { active: true, status: "active" } } },
+      select: { ...SESSION_USER_SELECT, memberships: { where: { active: true, status: "active" }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], select: SESSION_MEMBERSHIP_SELECT } },
     });
     if (!user || !user.active || user.account.status !== "active" || !user.memberships.length)
       throw new UnauthorizedException("Membership or account no longer active");
-    const rows = await this.loadPermissionRevisionRows(user.accountId);
+    const rows = await loadPermissionRevision(this.prisma, user.accountId);
     return this.buildSessionFromLoadedUser(user, rows, true);
   }
 
@@ -612,7 +616,7 @@ export class AuthService {
 
   private async buildSessionFromLoadedUser(
     loaded: any,
-    permissionRows: any[],
+    permissionsRevision: string,
     includeToken: boolean,
   ) {
     if (
@@ -629,7 +633,7 @@ export class AuthService {
 
     const memberships =
       this.mapMemberships(
-        loaded.memberships || [],
+        (loaded.memberships || []).filter((membership: any) => membership.accountId === loaded.accountId),
       );
 
     if (!memberships.length) {
@@ -664,11 +668,6 @@ export class AuthService {
     const membershipRevision =
       this.revisionFor(
         memberships,
-      );
-
-    const permissionsRevision =
-      this.revisionFor(
-        permissionRows,
       );
 
     const sessionRevision =
@@ -967,44 +966,6 @@ export class AuthService {
           };
         },
       );
-  }
-
-  private async loadPermissionRevisionRows(
-    accountId: string,
-  ) {
-    return this.prisma.permissionRule.findMany({
-      where: {
-        accountId,
-      },
-      orderBy: {
-        moduleKey:
-          "asc",
-      },
-      select: {
-        id:
-          true,
-        moduleKey:
-          true,
-        moduleLabel:
-          true,
-        owner:
-          true,
-        admin:
-          true,
-        branch:
-          true,
-        teacher:
-          true,
-        student:
-          true,
-        parent:
-          true,
-        accountant:
-          true,
-        locked:
-          true,
-      },
-    });
   }
 
   private revisionFor(

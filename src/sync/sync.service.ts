@@ -1,6 +1,10 @@
+import { normalizeRole } from "../common/roles";
+import { hasVerifiedAccount } from "../auth/authorization-revision";
+import { createBatchScopeReader } from "./request-scope";
 import { featureWriteEnforced, featureForSyncWrite, permitsFeatureWrite } from "../entitlements/feature-write-policy";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { createHash } from "node:crypto";
+import { includesPlatformCacheTable, platformCacheQueryArgs, CORE_PLATFORM_CACHE_TABLES, OPTIONAL_PLATFORM_CACHE_TABLES } from "./platform-cache-policy";
 import { Prisma } from "@prisma/client";
 import { AdmissionNumberService } from "../admissions/admission-number.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -204,7 +208,7 @@ export class SyncService {
       );
     }
 
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, actor);
 
     return this.syncPolicy.resolveFrontendPolicy({
       accountId,
@@ -226,7 +230,7 @@ export class SyncService {
       };
     }
 
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanPush(actor, accountId);
     await this.touchDevice({
       accountId,
@@ -238,6 +242,9 @@ export class SyncService {
     // Only load a feature snapshot when a mapped write is encountered. Share
     // the lookup within this request, never across accounts or requests.
     let featureSnapshot: Promise<{accountId:string;status:unknown;validUntil?:Date|null;graceEndsAt?:Date|null;featureFlags:unknown} | null> | undefined;
+    const readScope = process.env.SYNC_BATCH_SCOPE_REUSE === "off"
+      ? () => this.actorTenantScope(actor)
+      : createBatchScopeReader(() => this.actorTenantScope(actor));
     for (const record of dto.records || []) {
       try {
         const tableName = this.cleanTableName(record.tableName);
@@ -270,6 +277,7 @@ export class SyncService {
           actor,
           normalizedRecord,
           accountId,
+          readScope,
         );
 
         if (enforceFeatureWrites) {
@@ -345,7 +353,7 @@ export class SyncService {
    */
   async pull(actor: AuthUser, dto: PullSyncDto) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanPull(actor, accountId);
 
     if (!this.cleanString(actor.id)) {
@@ -631,7 +639,7 @@ export class SyncService {
       );
 
     await this.ensureAccount(
-      accountId,
+      accountId, actor,
     );
 
     await this.syncPolicy.assertCanWorkspaceBootstrap(
@@ -855,7 +863,7 @@ export class SyncService {
     dto: WorkspaceBootstrapDto,
   ) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanWorkspaceBootstrap(actor, accountId);
 
     const membership = await this.resolveWorkspaceMembership(actor, dto);
@@ -1084,25 +1092,11 @@ export class SyncService {
   }
 
   async bootstrap(user: { id?: string; accountId?: string; email?: string; role?: string }, dto?: PlatformCacheDto) {
-    const accountId = this.cleanId(dto?.accountId || user.accountId);
+    const accountId = this.requireActorAccount(user as AuthUser, dto?.accountId);
     if (!accountId) throw new BadRequestException("Account session is missing.");
 
-    await this.ensureAccount(accountId);
-    await this.syncPolicy.assertCanPlatformCache(
-      user as AuthUser,
-      accountId,
-    );
-    await this.touchDevice({
-      accountId,
-      userId: user.id,
-      deviceId: dto?.deviceId,
-      lastSeenAt: new Date(),
-    });
-
-    const [platformCache, syncStatus] = await Promise.all([
-      this.platformCache(user as AuthUser, { accountId, deviceId: dto?.deviceId, since: dto?.since }),
-      this.diagnostics(user as AuthUser, accountId),
-    ]);
+    const platformCache = await this.platformCache(user as AuthUser, { accountId, deviceId: dto?.deviceId, since: dto?.since, profile: dto?.profile });
+    const syncStatus = await this.diagnostics(user as AuthUser, accountId);
 
     return {
       ok: true,
@@ -1117,17 +1111,27 @@ export class SyncService {
     const accountId = this.requireActorAccount(actor, dto.accountId);
     if (!accountId) throw new BadRequestException("Account session is missing.");
 
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanPlatformCache(actor, accountId);
     await this.touchDevice({
       accountId,
+      userId: actor.id,
       deviceId: dto.deviceId,
       lastSeenAt: new Date(),
     });
 
-    const sinceDate = dto.since ? new Date(Number(dto.since)) : undefined;
+    const profile = dto.profile === "core" ? "core" : "full";
+    // Use a lower-bound watermark from BEFORE querying, not the response end.
+    // A small overlap on the next core request also covers clock granularity.
+    const checkpoint = Date.now();
+    const sinceDate = dto.since && Number(dto.since) <= checkpoint
+      ? new Date(Math.max(0, Number(dto.since) - 2_000)) : undefined;
+    // Explicit full profile is a snapshot, including the bounded billing lists.
+    // Only old clients keep the original invoice/payment/billing event delta.
+    const legacySince = dto.profile === undefined ? sinceDate : undefined;
     const records: any[] = [];
     const unavailableTables: string[] = [];
+    const unsupportedTables: string[] = [];
     const prisma = this.prisma as unknown as Record<string, any>;
 
     const add = (tableName: string, rowOrRows: any) => {
@@ -1161,11 +1165,12 @@ export class SyncService {
       methodName: "findUnique" | "findMany",
       args: Record<string, unknown>,
     ) => {
+      if (!includesPlatformCacheTable(profile, tableName)) return;
       const delegate = prisma[delegateName];
       const method = delegate?.[methodName];
 
       if (typeof method !== "function") {
-        unavailableTables.push(tableName);
+        (OPTIONAL_PLATFORM_CACHE_TABLES.has(tableName) ? unsupportedTables : unavailableTables).push(tableName);
         return;
       }
 
@@ -1173,7 +1178,7 @@ export class SyncService {
         const result =
           await method.call(
             delegate,
-            args,
+            platformCacheQueryArgs(profile, tableName, args, sinceDate),
           );
 
         add(tableName, result);
@@ -1193,10 +1198,10 @@ export class SyncService {
 
     await Promise.all([
       query("accounts", "account", "findUnique", { where: { id: accountId } }),
-      query("appUsers", "appUser", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 1000 }),
+      query("appUsers", "appUser", "findMany", { omit: { passwordHash: true }, where: { accountId }, orderBy: { updatedAt: "desc" }, take: 1000 }),
       query("userMemberships", "userMembership", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 2000 }),
       query("permissionRules", "permissionRule", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" } }),
-      query("userSessions", "userSession", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
+      query("userSessions", "userSession", "findMany", { omit: { refreshTokenHash: true }, where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
 
       query("commercialPlans", "commercialPlan", "findMany", { where: { active: true }, orderBy: { createdAt: "asc" } }),
       query("subscriptionPlans", "subscriptionPlan", "findMany", { where: { active: true }, orderBy: { priceMonthly: "asc" } }),
@@ -1298,9 +1303,9 @@ export class SyncService {
       ),
 
       query("platformReleaseNotes", "platformReleaseNote", "findMany", { where: { active: true }, orderBy: { createdAt: "desc" }, take: 200 }),
-      query("invoices", "invoice", "findMany", { where: { accountId, ...(sinceDate ? { updatedAt: { gte: sinceDate } } : {}) }, orderBy: { updatedAt: "desc" }, take: 100 }),
-      query("appPayments", "appPayment", "findMany", { where: { accountId, ...(sinceDate ? { updatedAt: { gte: sinceDate } } : {}) }, orderBy: { updatedAt: "desc" }, take: 100 }),
-      query("billingEvents", "billingEvent", "findMany", { where: { accountId, ...(sinceDate ? { createdAt: { gte: sinceDate } } : {}) }, orderBy: { createdAt: "desc" }, take: 100 }),
+      query("invoices", "invoice", "findMany", { where: { accountId, ...(legacySince ? { updatedAt: { gte: legacySince } } : {}) }, orderBy: { updatedAt: "desc" }, take: 100 }),
+      query("appPayments", "appPayment", "findMany", { where: { accountId, ...(legacySince ? { updatedAt: { gte: legacySince } } : {}) }, orderBy: { updatedAt: "desc" }, take: 100 }),
+      query("billingEvents", "billingEvent", "findMany", { where: { accountId, ...(legacySince ? { createdAt: { gte: legacySince } } : {}) }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("syncDevices", "syncDevice", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
       query("syncConflicts", "syncConflict", "findMany", { where: { accountId, status: { in: ["open", "resolved", "ignored"] } }, orderBy: { detectedAt: "desc" }, take: 100 }),
       query("apiClients", "apiClient", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
@@ -1320,9 +1325,12 @@ export class SyncService {
       ok: true,
       records,
       serverTime: Date.now(),
-      requestedTables: PLATFORM_CACHE_TABLE_NAMES.length,
+      profile,
+      checkpoint,
+      requestedTables: profile === "core" ? CORE_PLATFORM_CACHE_TABLES.length : PLATFORM_CACHE_TABLE_NAMES.length,
       returnedTables: [...new Set(records.map((record) => record.tableName))],
       unavailableTables: [...new Set(unavailableTables)],
+      unsupportedTables: [...new Set(unsupportedTables)],
     };
   }
 
@@ -1355,14 +1363,14 @@ export class SyncService {
   }
 
   async registerDevice(user: { id?: string; accountId?: string }, dto: RegisterSyncDeviceDto) {
-    const accountId = this.cleanId(dto.accountId || user.accountId);
+    const accountId = this.requireActorAccount(user as AuthUser, dto.accountId);
     const deviceId = this.cleanString(dto.deviceId);
 
     if (!accountId || !deviceId) {
       throw new BadRequestException("accountId and deviceId are required.");
     }
 
-    await this.ensureAccount(accountId);
+    await this.ensureAccount(accountId, user);
 
     const access = await this.syncPolicy.resolve({
       accountId,
@@ -1487,7 +1495,7 @@ export class SyncService {
   private async actorTenantScope(actor: AuthUser) {
     const accountId = this.requireActorAccount(actor);
     const userId = this.cleanString(actor?.id);
-    const role = String(actor?.role || "").trim().toLowerCase();
+    const role = normalizeRole(actor?.role);
 
     if (!userId) {
       throw new ForbiddenException(
@@ -1501,8 +1509,12 @@ export class SyncService {
           accountId,
           userId,
           active: true,
+          status: "active",
+          user: { active: true, accountId },
+          account: { status: "active" },
         },
         select: {
+          id: true,
           role: true,
           schoolId: true,
           branchId: true,
@@ -1516,11 +1528,18 @@ export class SyncService {
       );
     }
 
+    // Recheck the selected membership itself. An old actor role must not
+    // continue granting broad scope after a role change or revocation.
+    const selected = actor.activeMembershipId
+      ? memberships.find(membership => membership.id === actor.activeMembershipId)
+      : memberships.find(membership => normalizeRole(membership.role) === role);
+    if (!selected || normalizeRole(selected.role) !== role) {
+      throw new ForbiddenException("The selected membership is no longer authorized.");
+    }
     const roles = new Set([
-      role,
-      ...memberships.map((membership) =>
-        String(membership.role || "").toLowerCase(),
-      ),
+      String(selected.role || "").toLowerCase(),
+      ...(role ? [role] : []),
+      ...memberships.map(membership => String(membership.role || "").toLowerCase()),
     ]);
 
     const accountWide =
@@ -2778,13 +2797,10 @@ export class SyncService {
     );
   }
 
-  private async ensureAccount(accountId: string) {
-    const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
-    if (existing) return existing;
-
-    return this.prisma.account.create({
-      data: { id: accountId, name: "Local Account", email: null, status: "active" },
-    });
+  private async ensureAccount(accountId: string, actor?: object): Promise<void> {
+    if (hasVerifiedAccount(actor, accountId)) return;
+    const existing = await this.prisma.account.findUnique({ where: { id: accountId }, select: { status: true } });
+    if (existing?.status !== "active") throw new ForbiddenException("The account is unavailable or inactive.");
   }
 
   /**
@@ -3708,6 +3724,7 @@ export class SyncService {
     actor: AuthUser,
     record: NormalizedSyncPushRecord,
     activeAccountId: string,
+    readScope?: () => Promise<Awaited<ReturnType<SyncService["actorTenantScope"]>>>,
   ) {
     const tableName =
       this.cleanTableName(
@@ -3806,6 +3823,7 @@ export class SyncService {
         record.localId,
         tableName,
       ),
+      readScope ? await readScope() : undefined,
     );
   }
 

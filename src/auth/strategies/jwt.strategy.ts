@@ -36,6 +36,8 @@ import type {
   LightweightMembership,
 } from "../auth.service";
 
+import { SESSION_USER_SELECT, SESSION_MEMBERSHIP_SELECT, loadPermissionRevision, markVerifiedActor } from "../authorization-revision";
+
 export type JwtPayload = {
   sub?: string;
   id?: string;
@@ -124,82 +126,20 @@ export class JwtStrategy
       );
     }
 
-    const [
-      user,
-      permissionRows,
-    ] = await Promise.all([
+    const [user, permissionsRevision] = await Promise.all([
       this.prisma.appUser.findFirst({
-        where: {
-          id:
-            userId,
-          accountId:
-            tokenAccountId,
-          active:
-            true,
-        },
-        include: {
-          account:
-            true,
+        where: { id: userId, accountId: tokenAccountId, active: true },
+        select: {
+          ...SESSION_USER_SELECT,
           memberships: {
-            where: {
-              active:
-                true,
-              status: {
-                notIn: [
-                  "suspended",
-                  "revoked",
-                  "expired",
-                ],
-              },
-            },
-            orderBy: [
-              {
-                isDefault:
-                  "desc",
-              },
-              {
-                createdAt:
-                  "asc",
-              },
-            ],
+            where: { accountId: tokenAccountId, active: true,
+              status: { notIn: ["suspended", "revoked", "expired"] } },
+            orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+            select: SESSION_MEMBERSHIP_SELECT,
           },
         },
       }),
-
-      this.prisma.permissionRule.findMany({
-        where: {
-          accountId:
-            tokenAccountId,
-        },
-        orderBy: {
-          moduleKey:
-            "asc",
-        },
-        select: {
-          id:
-            true,
-          moduleKey:
-            true,
-          moduleLabel:
-            true,
-          owner:
-            true,
-          admin:
-            true,
-          branch:
-            true,
-          teacher:
-            true,
-          student:
-            true,
-          parent:
-            true,
-          accountant:
-            true,
-          locked:
-            true,
-        },
-      }),
+      loadPermissionRevision(this.prisma, tokenAccountId),
     ]);
 
     if (
@@ -366,11 +306,6 @@ export class JwtStrategy
         memberships,
       );
 
-    const permissionsRevision =
-      this.revisionFor(
-        permissionRows,
-      );
-
     const sessionRevision =
       this.revisionFor({
         userId:
@@ -393,7 +328,7 @@ export class JwtStrategy
         permissionsRevision,
       });
 
-    return {
+    return markVerifiedActor({
       id:
         user.id,
       accountId:
@@ -453,7 +388,7 @@ export class JwtStrategy
       membershipRevision,
       permissionsRevision,
       sessionRevision,
-    };
+    }, tokenAccountId);
   }
 
   private requireRole(

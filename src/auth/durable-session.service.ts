@@ -21,7 +21,7 @@ export class DurableSessionService {
     const [id, secret, extra] = presented.split('.');
     if (!id || !secret || extra || secret.length < 40) throw new UnauthorizedException('Invalid refresh session');
     const record = await this.prisma.userSession.findUnique({
-      where: { id }, include: { user: { include: { account: true } } },
+      where: { id }, select: { userId: true, accountId: true, revokedAt: true, expiresAt: true, refreshTokenHash: true, user: { select: { active: true, account: { select: { status: true } } } } },
     });
     if (!record || record.revokedAt || (record.expiresAt && record.expiresAt <= new Date()) ||
       !record.refreshTokenHash || record.refreshTokenHash !== this.hash(secret) ||

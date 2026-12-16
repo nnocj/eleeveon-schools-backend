@@ -263,6 +263,11 @@ export class RegisterSyncDeviceDto {
 }
 
 export class PlatformCacheDto {
+  /** Omitted by legacy clients: preserve the original full response. */
+  @IsOptional()
+  @IsIn(["core", "full"])
+  profile?: "core" | "full";
+
   @IsOptional()
   @IsString()
   accountId?: string;
