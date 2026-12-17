@@ -1,3 +1,4 @@
+import {FINANCE_ASSESSMENT_SYNC_CANDIDATES} from "./finance-assessment-access";
 /** Major 7: read-only, account-bound source inventory. No entitlement or data writes. */
 import type { Prisma } from '@prisma/client';
 import type { AuthUser } from '../common/auth-user';
@@ -34,6 +35,8 @@ export async function captureCloudMigrationSource(tx:Prisma.TransactionClient,ac
  const accountId=identity.accountId;
  const groups=await tx.syncRecord.groupBy({by:['tableName','isDeleted'],where:{accountId},_count:{_all:true}});
  const inventory=groups.map(g=>({table:g.tableName,deleted:g.isDeleted,count:g._count._all})).sort((a,b)=>a.table.localeCompare(b.table)||Number(a.deleted)-Number(b.deleted));
+ const dedicated=new Set<string>(FINANCE_ASSESSMENT_SYNC_CANDIDATES);
+ if(inventory.some(g=>g.count>0&&dedicated.has(g.table)))throw Error("Dedicated finance/assessment records require a compatible migration mapping; source capture blocked");
  const count=inventory.filter(g=>(MIGRATION_TABLES as readonly string[]).includes(g.table)).reduce((n,g)=>n+g.count,0);
  if(count>MAX_ROWS)throw Error('Cloud migration staging row limit exceeded');
  const rows=await tx.syncRecord.findMany({where:{accountId,tableName:{in:[...MIGRATION_TABLES]}},orderBy:[{tableName:'asc'},{id:'asc'}],take:MAX_ROWS+1,select:{id:true,accountId:true,tableName:true,localId:true,cloudId:true,version:true,updatedAt:true,isDeleted:true,payload:true}});

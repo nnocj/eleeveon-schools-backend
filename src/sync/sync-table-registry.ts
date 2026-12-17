@@ -1,3 +1,4 @@
+import { FINANCE_ASSESSMENT_SYNC_CANDIDATES } from "./finance-assessment-access";
 /**
  * src/sync/sync-table-registry.ts
  * Canonical backend synchronization registry.
@@ -86,6 +87,7 @@ export const LOCAL_FIRST_TABLES = new Set<string>(LOCAL_FIRST_SYNC_TABLE_NAMES);
 export const PLATFORM_CACHE_TABLES = new Set<string>(PLATFORM_CACHE_TABLE_NAMES);
 export const BLOCKED_PUSH_TABLES = new Set<string>([
   ...PLATFORM_CACHE_TABLE_NAMES, ...BACKEND_ONLY_TABLE_NAMES, ...LOCAL_ONLY_TABLE_NAMES,
+  ...FINANCE_ASSESSMENT_SYNC_CANDIDATES, // staged; never generic browser push yet
 ]);
 
 export const SCHOOL_REQUIRED_TABLES = new Set<string>([

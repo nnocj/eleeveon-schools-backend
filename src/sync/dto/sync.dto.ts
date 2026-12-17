@@ -316,3 +316,36 @@ export type SyncEntitlementMetadata = {
   validUntil?: string | null;
   status?: string;
 };
+
+/** Opt-in finance/assessment preview. No client-supplied relationship evidence. */
+export class FinanceAssessmentPreviewScopeDto {
+  @IsString()
+  accountId!: string;
+
+  @IsString()
+  membershipId!: string;
+}
+
+export class FinanceAssessmentPreviewWriteDto extends FinanceAssessmentPreviewScopeDto {
+  @IsString()
+  tableName!: string;
+
+  @IsString()
+  localId!: string;
+
+  @IsInt()
+  @Min(0)
+  expectedVersion!: number;
+
+  @IsObject()
+  payload!: Record<string, unknown>;
+}
+
+export class FinanceRequirementsPreviewWriteDto extends FinanceAssessmentPreviewScopeDto {
+  @IsString()
+  requestId!: string;
+  @IsIn(["assign", "receipt", "reverse"])
+  action!: string;
+  @IsObject()
+  payload!: Record<string, unknown>;
+}

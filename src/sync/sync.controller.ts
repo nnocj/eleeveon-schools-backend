@@ -25,6 +25,9 @@ import { Roles } from "../common/roles.decorator";
 import { RolesGuard } from "../common/roles.guard";
 
 import {
+  FinanceAssessmentPreviewScopeDto,
+  FinanceAssessmentPreviewWriteDto,
+  FinanceRequirementsPreviewWriteDto,
   PlatformCacheDto,
   PullSyncDto,
   PushSyncDto,
@@ -84,6 +87,26 @@ export class SyncController {
           dto.deviceId,
       },
     );
+  }
+
+  @Post("finance-assessment-preview/read")
+  financeAssessmentPreviewRead(@Req() req: AuthenticatedRequest, @Body() dto: FinanceAssessmentPreviewScopeDto) {
+    return this.syncService.financeAssessmentPreviewRead(req.user, dto);
+  }
+
+  @Post("finance-assessment-preview/write")
+  financeAssessmentPreviewWrite(@Req() req: AuthenticatedRequest, @Body() dto: FinanceAssessmentPreviewWriteDto) {
+    return this.syncService.financeAssessmentPreviewWrite(req.user, dto);
+  }
+
+  @Post("finance-requirements-preview/read")
+  financeRequirementsPreviewRead(@Req() req: AuthenticatedRequest, @Body() dto: FinanceAssessmentPreviewScopeDto) {
+    return this.syncService.financeRequirementsPreviewRead(req.user, dto);
+  }
+
+  @Post("finance-requirements-preview/write")
+  financeRequirementsPreviewWrite(@Req() req: AuthenticatedRequest, @Body() dto: FinanceRequirementsPreviewWriteDto) {
+    return this.syncService.financeRequirementsPreviewWrite(req.user, dto);
   }
 
   @Post("pull")

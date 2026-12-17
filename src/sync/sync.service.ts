@@ -1,9 +1,13 @@
+import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, type FinanceData } from "./finance-requirements-preview";
+import { freezeAssessmentAtOpening, preserveOpeningFreeze, assertFrozenScore, assertFrozenClosure, preparePublication } from './finance-assessment-publication';
+import { PREVIEW_TABLES, PREVIEW_RELATIONS, previewEnabled, preparePreviewWrite, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
+import type { Membership, Row } from "./finance-assessment-access";
 import { normalizeRole } from "../common/roles";
 import { hasVerifiedAccount } from "../auth/authorization-revision";
 import { createBatchScopeReader } from "./request-scope";
 import { featureWriteEnforced, featureForSyncWrite, permitsFeatureWrite } from "../entitlements/feature-write-policy";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { includesPlatformCacheTable, platformCacheQueryArgs, CORE_PLATFORM_CACHE_TABLES, OPTIONAL_PLATFORM_CACHE_TABLES } from "./platform-cache-policy";
 import { Prisma } from "@prisma/client";
 import { AdmissionNumberService } from "../admissions/admission-number.service";
@@ -12,6 +16,9 @@ import type { AuthUser } from "../common/auth-user";
 import { RealtimeEventsService } from "../realtime/realtime-events.service";
 import { SubscriptionSyncPolicyService } from "./subscription-sync-policy.service";
 import {
+  FinanceAssessmentPreviewScopeDto,
+  FinanceAssessmentPreviewWriteDto,
+  FinanceRequirementsPreviewWriteDto,
   DEFAULT_SYNC_PULL_LIMIT,
   MAX_SYNC_PULL_LIMIT,
   PlatformCacheDto,
@@ -214,6 +221,157 @@ export class SyncService {
       accountId,
       role: actor.role,
     });
+  }
+
+  /** Separate preview route: never grants generic push/pull or production activation. */
+  private async financeAssessmentPreviewAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
+    const accountId = this.requireActorAccount(actor, dto.accountId);
+    if (dto.accountId !== accountId || !previewEnabled(accountId, process.env.FINANCE_ASSESSMENT_PREVIEW, process.env.FINANCE_ASSESSMENT_PREVIEW_ACCOUNTS)) {
+      throw new ForbiddenException("Finance and assessment preview is not available.");
+    }
+    if (!this.cleanString(dto.membershipId) || !this.cleanString(actor.id)) throw new ForbiddenException("Selected membership required.");
+    // Keep the existing commercial policy; explicit membership is checked again inside the transaction.
+    if (write) await this.syncPolicy.assertCanPush(actor, accountId);
+    else await this.syncPolicy.assertCanPull(actor, accountId);
+    return accountId;
+  }
+
+  private async financeAssessmentPreviewMembership(tx: Prisma.TransactionClient, actor: AuthUser, accountId: string, membershipId: string): Promise<Membership> {
+    const m = await tx.userMembership.findFirst({ where: {
+      id: membershipId, accountId, userId: actor.id, active: true, status: "active",
+      user: { active: true, accountId }, account: { status: "active" },
+    }});
+    const role = normalizeRole(m?.role);
+    if (!m || !m.schoolId || !m.branchId || (role !== "branch_admin" && role !== "teacher") || (role === "teacher" && !m.teacherId) || normalizeRole(actor.role)!==role || (actor.activeMembershipId && actor.activeMembershipId!==m.id)) {
+      throw new ForbiddenException("Active Branch Admin or Teacher membership required.");
+    }
+    return { id:m.id, userId:actor.id, accountId, schoolId:m.schoolId, branchId:m.branchId,
+      role, teacherId:m.teacherId ?? undefined, active:true, status:"active" };
+  }
+
+  private financeAssessmentPreviewRow(r: { localId: string | null; accountId: string; version: number; updatedAt: bigint; isDeleted: boolean; payload: unknown }): Row {
+    const payload = r.payload;
+    if (!r.localId || !payload || typeof payload !== "object" || Array.isArray(payload)) throw new ConflictException("Invalid stored record; reconcile preview data.");
+    const row = payload as Row;
+    if (row.accountId !== r.accountId || (row.id !== undefined && row.id !== r.localId)) throw new ConflictException("Stored record identity mismatch.");
+    return { ...row, id:r.localId, accountId:r.accountId, version:r.version, updatedAt:Number(r.updatedAt), isDeleted:r.isDeleted || row.isDeleted===true };
+  }
+
+  private async financeAssessmentPreviewData(tx: Prisma.TransactionClient, m: Membership): Promise<PreviewData> {
+    const records = await tx.syncRecord.findMany({ where: {
+      accountId:m.accountId, tableName:{ in:[...PREVIEW_TABLES,...PREVIEW_RELATIONS,"contextReportSnapshots"] },
+      AND:[{ payload:{ path:["schoolId"], equals:m.schoolId } },{ payload:{ path:["branchId"], equals:m.branchId } }],
+    }, take:20001 });
+    if (records.length>20000) throw new ConflictException("Preview branch exceeds the bounded snapshot limit; use a future paged release.");
+    const data: Record<string,Row[]> = {};
+    const identities = new Set<string>();
+    for (const record of records) {
+      const row=this.financeAssessmentPreviewRow(record);
+      const key=record.tableName+":"+record.localId;
+      if (identities.has(key)) throw new ConflictException("Duplicate stored identity; reconcile before preview synchronization.");
+      identities.add(key);
+      (data[record.tableName]??=[]).push(row);
+    }
+    return data as PreviewData;
+  }
+
+  async financeAssessmentPreviewRead(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto) {
+    const accountId=await this.financeAssessmentPreviewAccount(actor,dto,false);
+    return this.prisma.$transaction(async tx=>{
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const data=await this.financeAssessmentPreviewData(tx,m);
+      return { membershipId:m.id, accountId, schoolId:m.schoolId, branchId:m.branchId, role:m.role,
+        records:visiblePreviewRows(m,actor.id,data,Date.now()) };
+    },{ isolationLevel:Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async financeAssessmentPreviewWrite(actor: AuthUser, dto: FinanceAssessmentPreviewWriteDto) {
+    const accountId=await this.financeAssessmentPreviewAccount(actor,dto,true);
+    if (!PREVIEW_TABLES.includes(dto.tableName as typeof PREVIEW_TABLES[number])) throw new ForbiddenException("Preview table is not writable.");
+    const localId=this.requireLocalId(dto.localId,dto.tableName);
+    // All relationship reads, duplicate checks and writes share one SERIALIZABLE transaction.
+    // A serialization failure is a retryable conflict; never retry with stale evidence.
+    try {
+      return await this.prisma.$transaction(async tx=>{
+        const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+        const data=await this.financeAssessmentPreviewData(tx,m);
+        const matches=await tx.syncRecord.findMany({where:{accountId,tableName:dto.tableName,localId},take:2});
+        if(matches.length>1) throw new ConflictException("Duplicate stored identity; reconcile before writing.");
+        const existing=matches[0];
+        const previous=existing?{row:this.financeAssessmentPreviewRow(existing),version:existing.version}:undefined;
+        const now=Date.now();
+        let row:Row;
+        let publication:Row[]=[];
+        try {
+          if(dto.tableName==='assessmentContexts'&&dto.payload.status==='published') {
+            const result=preparePublication(m,data,{...dto,localId},previous,now,randomUUID);
+            row=result.row; publication=result.snapshots;
+          } else {
+            row=preparePreviewWrite(m,actor.id,data,{...dto,localId},previous,now);
+            if(dto.tableName==='assessmentContexts') {
+              row=row.status==='open'&&previous?.row.status==='draft'?{...row,frozenAssessment:freezeAssessmentAtOpening(m,data,row,now)}:preserveOpeningFreeze(row,previous?.row);
+              if(row.status==='closed') assertFrozenClosure(m,data,row);
+            } else if(dto.tableName==='contextScores') assertFrozenScore(m,data,row);
+          }
+        }
+        catch(error) { throw new ConflictException(error instanceof Error?error.message:"Preview validation failed."); }
+        const version=(existing?.version??0)+1;
+        const payload={...row,version,updatedAt:now,createdAt:previous?.row.createdAt??now};
+        const recordData={version,updatedAt:BigInt(now),isDeleted:false,payload:payload as Prisma.InputJsonObject};
+        const saved=existing?await tx.syncRecord.update({where:{id:existing.id},data:recordData}):
+          await tx.syncRecord.create({data:{...recordData,accountId,tableName:dto.tableName,localId,deviceId:"finance-assessment-preview"}});
+        if(publication.length) await tx.syncRecord.createMany({data:publication.map(snapshot=>({accountId,tableName:"contextReportSnapshots",localId:String(snapshot.id),deviceId:"finance-assessment-preview",version:1,updatedAt:BigInt(now),isDeleted:false,payload:{...snapshot,version:1,createdAt:now,updatedAt:now} as Prisma.InputJsonObject}))});
+        const responseRow=this.financeAssessmentPreviewRow(saved);
+        delete responseRow.frozenAssessment; delete responseRow.publishedByUserId;
+        return { membershipId:m.id,accountId,schoolId:m.schoolId,branchId:m.branchId,role:m.role,
+          records:[{tableName:dto.tableName,row:responseRow}] };
+      },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    } catch(error) {
+      if ((error as {code?:string})?.code==="P2034" || (error as {code?:string})?.code==="P2002") throw new ConflictException("Concurrent write; refresh and reconcile before retrying.");
+      throw error;
+    }
+  }
+
+  // Dedicated prospectus preview stays isolated from legacy financial balances.
+  private async financeRequirementsAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
+    if (process.env.FINANCE_REQUIREMENTS_PREVIEW !== "true") throw new ForbiddenException("Dedicated requirements preview is not available.");
+    return this.financeAssessmentPreviewAccount(actor,dto,write);
+  }
+
+  private async financeRequirementsData(tx: Prisma.TransactionClient,m: Membership): Promise<FinanceData> {
+    if(m.role!=="branch_admin") throw new ForbiddenException("Branch Admin required.");
+    const stored=await tx.syncRecord.findMany({where:{accountId:m.accountId,tableName:{in:[...FINANCE_PREVIEW_TABLES,...FINANCE_RELATIONS]},AND:[{payload:{path:["schoolId"],equals:m.schoolId}},{payload:{path:["branchId"],equals:m.branchId}}]},take:20001});
+    if(stored.length>20000) throw new ConflictException("Dedicated requirements preview exceeds branch limit.");
+    const data:Record<string,Row[]>={};const seen=new Set<string>();
+    for(const r of stored){const key=r.tableName+":"+r.localId;if(seen.has(key))throw new ConflictException("Duplicate stored identity.");seen.add(key);(data[r.tableName]??=[]).push(this.financeAssessmentPreviewRow(r));}
+    return data;
+  }
+
+  async financeRequirementsPreviewRead(actor: AuthUser,dto: FinanceAssessmentPreviewScopeDto) {
+    const accountId=await this.financeRequirementsAccount(actor,dto,false);
+    return this.prisma.$transaction(async tx=>{
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const data=await this.financeRequirementsData(tx,m);
+      const records=financePreviewRows(m,actor.id,data);
+      if(JSON.stringify(records).length>4000000)throw new ConflictException("Requirements preview exceeds response limit.");
+      return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records};
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+  }
+
+  async financeRequirementsPreviewWrite(actor: AuthUser,dto: FinanceRequirementsPreviewWriteDto) {
+    const accountId=await this.financeRequirementsAccount(actor,dto,true);
+    try{return await this.prisma.$transaction(async tx=>{
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const data=await this.financeRequirementsData(tx,m);const now=Date.now();
+      let result:Awaited<ReturnType<typeof prepareFinanceMutation>>;
+      try{const fingerprint=createHash("sha256").update(JSON.stringify([dto.action,dto.payload])).digest("hex");result=await prepareFinanceMutation(m,actor.id,data,dto,now,randomUUID,fingerprint);}catch(error){throw new ConflictException(error instanceof Error?error.message:"Invalid requirement mutation.");}
+      if(Object.values(data).reduce((n,rows)=>n+rows.length,0)+result.rows.length>20000)throw new ConflictException("Requirements preview exceeds branch limit.");
+      const merged:Record<string,readonly Row[]>={...data};for(const {tableName,row} of result.rows)merged[tableName]=[...(merged[tableName]??[]),row];
+      const records=financePreviewRows(m,actor.id,merged);
+      if(JSON.stringify(records).length>4000000)throw new ConflictException("Requirements preview exceeds response limit.");
+      if(result.rows.length)await tx.syncRecord.createMany({data:result.rows.map(({tableName,row})=>({accountId,tableName,localId:String(row.id),deviceId:"finance-requirements-preview",version:1,updatedAt:BigInt(now),isDeleted:false,payload:row as Prisma.InputJsonObject}))});
+      return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records,replayed:result.replayed};
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});}catch(error){if(["P2034","P2002"].includes((error as {code?:string})?.code??""))throw new ConflictException("Concurrent requirement update; retry the same request after reconciliation.");throw error;}
   }
 
   async push(actor: AuthUser, dto: PushSyncDto) {
