@@ -224,27 +224,30 @@ export class SyncService {
   }
 
   /** Dedicated route; authenticated account, subscription policy and selected membership remain mandatory. */
-  private async financeAssessmentPreviewAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
+  private async financeAssessmentPreviewAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
     if (dto.accountId !== accountId) {
       throw new ForbiddenException("Finance and assessment preview is not available.");
     }
     if (!this.cleanString(dto.membershipId) || !this.cleanString(actor.id)) throw new ForbiddenException("Selected membership required.");
-    // Keep the existing commercial policy; explicit membership is checked again inside the transaction.
-    if (write) await this.syncPolicy.assertCanPush(actor, accountId);
-    else await this.syncPolicy.assertCanPull(actor, accountId);
     return accountId;
   }
 
-  private async financeAssessmentPreviewMembership(tx: Prisma.TransactionClient, actor: AuthUser, accountId: string, membershipId: string): Promise<Membership> {
+  private async financeAssessmentPreviewMembership(tx: Prisma.TransactionClient, actor: AuthUser, accountId: string, membershipId: string, write: boolean): Promise<Membership> {
     const m = await tx.userMembership.findFirst({ where: {
-      id: membershipId, accountId, userId: actor.id, active: true, status: "active",
+      id: membershipId, accountId, userId: actor.id, active: true, status: "active", endedAt: null, suspendedAt: null,
       user: { active: true, accountId }, account: { status: "active" },
     }});
     const role = normalizeRole(m?.role);
-    if (!m || !m.schoolId || !m.branchId || (role !== "branch_admin" && role !== "teacher") || (role === "teacher" && !m.teacherId) || normalizeRole(actor.role)!==role || (actor.activeMembershipId && actor.activeMembershipId!==m.id)) {
-      throw new ForbiddenException("Active Branch Admin or Teacher membership required.");
+    if (!m || !m.schoolId || !m.branchId || (role !== "branch_admin" && role !== "teacher") || (role === "teacher" && !m.teacherId)) {
+      throw new ForbiddenException("The selected membership does not have access to these records.");
     }
+    // Like ordinary scoped pull, use the authenticated user's explicitly selected
+    // active membership, not the default role embedded in a multi-role JWT.
+    // Commercial policy must also be evaluated for that verified role.
+    const selectedActor: AuthUser = { ...actor, role, activeRole: role, activeMembershipId: m.id };
+    if (write) await this.syncPolicy.assertCanPush(selectedActor, accountId);
+    else await this.syncPolicy.assertCanPull(selectedActor, accountId);
     return { id:m.id, userId:actor.id, accountId, schoolId:m.schoolId, branchId:m.branchId,
       role, teacherId:m.teacherId ?? undefined, active:true, status:"active" };
   }
@@ -276,9 +279,9 @@ export class SyncService {
   }
 
   async financeAssessmentPreviewRead(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto) {
-    const accountId=await this.financeAssessmentPreviewAccount(actor,dto,false);
+    const accountId=await this.financeAssessmentPreviewAccount(actor,dto);
     return this.prisma.$transaction(async tx=>{
-      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId,false);
       const data=await this.financeAssessmentPreviewData(tx,m);
       return { membershipId:m.id, accountId, schoolId:m.schoolId, branchId:m.branchId, role:m.role,
         records:visiblePreviewRows(m,actor.id,data,Date.now()) };
@@ -286,14 +289,14 @@ export class SyncService {
   }
 
   async financeAssessmentPreviewWrite(actor: AuthUser, dto: FinanceAssessmentPreviewWriteDto) {
-    const accountId=await this.financeAssessmentPreviewAccount(actor,dto,true);
+    const accountId=await this.financeAssessmentPreviewAccount(actor,dto);
     if (!PREVIEW_TABLES.includes(dto.tableName as typeof PREVIEW_TABLES[number])) throw new ForbiddenException("Preview table is not writable.");
     const localId=this.requireLocalId(dto.localId,dto.tableName);
     // All relationship reads, duplicate checks and writes share one SERIALIZABLE transaction.
     // A serialization failure is a retryable conflict; never retry with stale evidence.
     try {
       return await this.prisma.$transaction(async tx=>{
-        const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+        const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId,true);
         const data=await this.financeAssessmentPreviewData(tx,m);
         const matches=await tx.syncRecord.findMany({where:{accountId,tableName:dto.tableName,localId},take:2});
         if(matches.length>1) throw new ConflictException("Duplicate stored identity; reconcile before writing.");
@@ -333,8 +336,8 @@ export class SyncService {
   }
 
   // Dedicated prospectus preview stays isolated from legacy financial balances.
-  private async financeRequirementsAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
-    return this.financeAssessmentPreviewAccount(actor,dto,write);
+  private async financeRequirementsAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto) {
+    return this.financeAssessmentPreviewAccount(actor,dto);
   }
 
   private async financeRequirementsData(tx: Prisma.TransactionClient,m: Membership): Promise<FinanceData> {
@@ -347,9 +350,9 @@ export class SyncService {
   }
 
   async financeRequirementsPreviewRead(actor: AuthUser,dto: FinanceAssessmentPreviewScopeDto) {
-    const accountId=await this.financeRequirementsAccount(actor,dto,false);
+    const accountId=await this.financeRequirementsAccount(actor,dto);
     return this.prisma.$transaction(async tx=>{
-      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId,false);
       const data=await this.financeRequirementsData(tx,m);
       const records=financePreviewRows(m,actor.id,data);
       if(JSON.stringify(records).length>4000000)throw new ConflictException("Requirements preview exceeds response limit.");
@@ -358,9 +361,9 @@ export class SyncService {
   }
 
   async financeRequirementsPreviewWrite(actor: AuthUser,dto: FinanceRequirementsPreviewWriteDto) {
-    const accountId=await this.financeRequirementsAccount(actor,dto,true);
+    const accountId=await this.financeRequirementsAccount(actor,dto);
     try{return await this.prisma.$transaction(async tx=>{
-      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId);
+      const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId,true);
       const data=await this.financeRequirementsData(tx,m);const now=Date.now();
       let result:Awaited<ReturnType<typeof prepareFinanceMutation>>;
       try{const fingerprint=createHash("sha256").update(JSON.stringify([dto.action,dto.payload])).digest("hex");result=await prepareFinanceMutation(m,actor.id,data,dto,now,randomUUID,fingerprint);}catch(error){throw new ConflictException(error instanceof Error?error.message:"Invalid requirement mutation.");}
