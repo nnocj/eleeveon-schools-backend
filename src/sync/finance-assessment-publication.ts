@@ -34,10 +34,25 @@ export function freezeAssessmentAtOpening(m:Membership,data:PreviewData,ctx:Row,
  const records=contextRecords(m,data,ctx),assignments=records.filter(r=>r.tableName==='assessmentContextSubjects').map(r=>r.row);
  if(!assignments.length)throw Error('Assign subjects first.');
  const classIds=new Set(assignments.map(a=>a.classId)),subjectIds=new Set(assignments.map(a=>a.subjectId)),csIds=new Set(assignments.map(a=>a.classSubjectId));
- const enrollments=scoped(m,data,'studentEnrollments').filter(e=>classIds.has(e.classId)&&e.academicPeriodId===ctx.academicPeriodId&&e.status==='active').map(e=>pick(e,['studentId','classId','academicPeriodId','status']));
+ const selections=records.filter(r=>r.tableName==='assessmentContextCandidates').map(r=>r.row);
+ const studentRows=(data.students??[]).filter(s=>s.accountId===m.accountId&&s.schoolId===m.schoolId&&s.branchId===m.branchId);
+ const byStudent=new Map(studentRows.map(s=>[s.id,s]));
+ const enrollments=scoped(m,data,'studentEnrollments').filter(e=>{
+  if(e.academicPeriodId!==ctx.academicPeriodId||e.status!=='active'||!assignments.some(a=>a.classId===e.classId&&(a.candidateMode==='all'||selections.some(c=>c.classId===e.classId&&c.studentId===e.studentId))))return false;
+  const student=byStudent.get(e.studentId);
+  // A removed, withdrawn, transferred or graduated student must not block an
+  // otherwise valid class. Missing names are resolved later, without inventing
+  // student identities or crossing a tenant boundary.
+  return !student||live(student,m)&&(!student.status||student.status==='active');
+ }).map(e=>pick(e,['studentId','classId','academicPeriodId','status']));
  const studentIds=new Set(enrollments.map(e=>e.studentId));
- const students=scoped(m,data,'students').filter(s=>studentIds.has(s.id)).map(s=>pick(s,['fullName','admissionNumber']));
- if(students.length!==studentIds.size||students.some(s=>!text(s.fullName)))throw Error('Missing candidate identity; synchronize student records first.');
+ // An authoritative active enrollment identifies the candidate even if the
+ // student's name has not reached the cloud yet. Preserve that ID in the frozen
+ // roster, allow score entry, and resolve missing names before issuing results.
+ const students=sorted([...studentIds].map(studentId=>{
+  const student=byStudent.get(studentId);
+  return student?pick(student,['fullName','admissionNumber']):{id:studentId,accountId:m.accountId,schoolId:m.schoolId,branchId:m.branchId};
+ }));
  const classes=scoped(m,data,'classes').filter(r=>classIds.has(r.id)).map(r=>pick(r,['name']));
  const subjects=scoped(m,data,'subjects').filter(r=>subjectIds.has(r.id)).map(r=>pick(r,['name']));
  const classSubjects=scoped(m,data,'classSubjects').filter(r=>csIds.has(r.id)).map(r=>pick(r,['classId','subjectId','academicPeriodId']));
@@ -61,7 +76,19 @@ export function assertFrozenScore(m:Membership,data:PreviewData,row:Row){
  const roster=f.data.students.filter(s=>f.data.enrollments.some(e=>e.classId===a.classId&&e.studentId===s.id));const choices=assessmentChoices([{tableName:'assessmentContexts',row:contextRow(ctx)},...f.records],scope(m),{classId:text(a.classId),classSubjectId:text(a.classSubjectId),subjectId:text(a.subjectId),academicPeriodId:text(a.academicPeriodId)});
  if(choices.length!==1||!eligibleRoster(roster as (Row&{id:unknown})[],f.records,scope(m),choices[0]).some(s=>s.id===row.studentId)||!directItems(f.data.items,scope(m),choices[0]).some(i=>i.id===row.assessmentStructureItemId))throw Error('Candidate or item is not in the frozen assessment.');
 }
+function resolveFrozenStudentIdentities(m:Membership,data:PreviewData,f:FrozenAssessment):FrozenAssessment{
+ // Known historical names remain immutable; only fill an identity that was
+ // missing when entry opened, from the same authenticated branch.
+ const students=f.data.students.map(s=>{
+  if(text(s.fullName).trim())return s;
+  const current=scoped(m,data,'students').find(r=>r.id===s.id);
+  if(!current||!text(current.fullName).trim())throw Error('Missing candidate identity');
+  return {...s,fullName:current.fullName,admissionNumber:current.admissionNumber??s.admissionNumber};
+ });
+ return {...f,data:{...f.data,students}};
+}
 function publicationReports(m:Membership,data:PreviewData,ctx:Row,f:FrozenAssessment){
+ f=resolveFrozenStudentIdentities(m,data,f);
  const scores=scoped(m,data,'contextScores').filter(r=>r.contextId===ctx.id&&r.academicPeriodId===ctx.academicPeriodId).map(row=>({tableName:'contextScores',row}));
  const result=reports(f,m,{...contextRow(ctx),status:'published'},scores);
  if(!result.length||result.some(r=>!r.rows.length||r.rows.some(s=>s.results.some(x=>x.status==='incomplete'||x.status==='complete'&&x.gradingStructureId&&!x.grade))))throw Error('Complete or explicitly mark every applicable subject before closing or publishing.');
@@ -70,7 +97,7 @@ function publicationReports(m:Membership,data:PreviewData,ctx:Row,f:FrozenAssess
 export function assertFrozenClosure(m:Membership,data:PreviewData,ctx:Row){const f=frozen(ctx);if(f)publicationReports(m,data,ctx,f);}
 export function preparePublication(m:Membership,data:PreviewData,cmd:PreviewCommand,previous:PreviewExisting|undefined,now:number,newId:()=>string){
  if(m.role!=='branch_admin'||!previous||!live(previous.row,m)||previous.row.id!==cmd.localId||previous.version!==cmd.expectedVersion||previous.row.status!=='closed'||cmd.payload.status!=='published'||cmd.tableName!=='assessmentContexts')throw Error('Only a closed assessment may be published by Branch Admin.');
- const ctx=previous.row,f=frozen(ctx);if(!f)throw Error('This assessment predates frozen configuration and cannot be published in this preview.');
+ const ctx=previous.row,opening=frozen(ctx);if(!opening)throw Error('This assessment predates frozen configuration and cannot be published in this preview.');const f=resolveFrozenStudentIdentities(m,data,opening);
  if(Object.keys(cmd.payload).some(k=>!contextKeys.includes(k))||contextKeys.some(k=>k!=='status'&&(cmd.payload[k]??undefined)!==(ctx[k]??undefined)))throw Error('Publication cannot change the assessment configuration.');
  if(scoped(m,data,'contextReportSnapshots').some(r=>r.contextId===ctx.id))throw Error('Publication already exists; refresh.');
  const published={...contextRow(ctx),status:'published'};const result=publicationReports(m,data,ctx,f);

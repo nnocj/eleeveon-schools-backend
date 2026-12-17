@@ -33,13 +33,17 @@ export async function prepareFinanceMutation(m:Membership,user:string,data:Finan
  if(prior.length){const r=prior[0];if(prior.length!==1||!tenant(m,r)||r.isDeleted===true||r.financeRequestFingerprint!==fingerprint||r.financeRequestMembershipId!==m.id||r.financeRequestUserId!==user)throw Error('Request identity conflict');return {rows:[],replayed:true};}
  const staged:FinanceRow[]=[];let first=true;
  const allocate=()=>{if(first){first=false;return command.requestId;}return newId();};
+ const target=command.action==='assign'?parseTarget(p.target):undefined;
  const roster=async(_scope:unknown,period:string)=>{
   const one=(table:string,id:unknown)=>(data[table]??[]).filter(r=>r.id===id&&live(m,r));
   if(one('academicPeriods',period).length!==1)throw Error('Academic period unavailable');
   const out: Awaited<ReturnType<ProspectusTransaction["roster"]>> = [];
   for(const r of data.studentEnrollments??[]){if(!live(m,r)||r.academicPeriodId!==period||r.status!=='active')continue;
+   if(target?.mode==='class'&&!target.classIds.includes(String(r.classId))||target?.mode==='selected'&&!target.studentIds.includes(String(r.studentId)))continue;
+   const student=(data.students??[]).find(s=>tenant(m,s)&&s.id===r.studentId);
+   if(student&&(!live(m,student)||student.status&&student.status!=='active'))continue;
    const students=one('students',r.studentId),classes=one('classes',r.classId);
-   if(students.length!==1||classes.length!==1||!uuid(r.studentId)||!uuid(r.classId)||students[0].status==='withdrawn')throw Error('Roster requires reconciliation');
+   if(students.length!==1||classes.length!==1||!uuid(r.studentId)||!uuid(r.classId))throw Error('Roster requires reconciliation');
    out.push({accountId:m.accountId,schoolId:m.schoolId,branchId:m.branchId,academicPeriodId:period,studentId:r.studentId,classId:r.classId,active:true});
   }return out;
  };
