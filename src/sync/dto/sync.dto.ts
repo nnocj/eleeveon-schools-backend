@@ -344,7 +344,7 @@ export class FinanceAssessmentPreviewWriteDto extends FinanceAssessmentPreviewSc
 export class FinanceRequirementsPreviewWriteDto extends FinanceAssessmentPreviewScopeDto {
   @IsString()
   requestId!: string;
-  @IsIn(["assign", "receipt", "reverse"])
+  @IsIn(["assign", "receipt", "reverse", "delete"])
   action!: string;
   @IsObject()
   payload!: Record<string, unknown>;

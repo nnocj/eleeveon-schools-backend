@@ -33,7 +33,7 @@ export function preparePreviewWrite(m:Membership,userId:string,data:PreviewData,
  const sameScope=(r:Row)=>r.accountId===m.accountId&&r.schoolId===m.schoolId&&r.branchId===m.branchId;
  const live=(r:Row)=>sameScope(r)&&r.isDeleted!==true&&r.active!==false;
  const one=(t:keyof PreviewData,key:unknown):Row=>{const hits=(data[t]??[]).filter(r=>r.id===key&&live(r));if(hits.length!==1)fail('Missing or ambiguous '+t);return hits[0];};
- const matching=(t:keyof PreviewData,keys:string[]) => (data[t]??[]).filter(r=>sameScope(r)&&r.id!==row.id&&keys.every(k=>r[k]===row[k]));
+ const matching=(t:keyof PreviewData,keys:string[]) => (data[t]??[]).filter(r=>live(r)&&r.id!==row.id&&keys.every(k=>r[k]===row[k]));
  if(previous){if(!sameScope(previous.row)||previous.row.id!==row.id||previous.row.isDeleted===true||previous.row.locked===true||previous.row.published===true)fail('Existing record is outside scope or locked');for(const k of identityKeys)if(previous.row[k]!==row[k])fail('Immutable identity');}
  one('academicPeriods',row.academicPeriodId);
  if(table==='contextScores'){policy.assertScoreWrite(row,previous?.row);return row;}
@@ -83,4 +83,24 @@ export function visiblePreviewRows(m:Membership,userId:string,data:PreviewData,n
  const ordinary=PREVIEW_TABLES.flatMap(tableName=>(data[tableName]??[]).filter(r=>r.isDeleted!==true&&policy.mayRead(tableName,r)&&(m.role!=='teacher'||teacherVisibleContext(tableName==='assessmentContexts'?r.id:r.contextId))).map(r=>({tableName,row:Object.fromEntries(['id','accountId','schoolId','branchId','version','createdAt','updatedAt','isDeleted',...fields[tableName]].filter(k=>r[k]!==undefined).map(k=>[k,r[k]]))})));
  const historical=(data.contextReportSnapshots??[]).filter(r=>r.isDeleted!==true&&policy.mayRead('contextReportSnapshots',r)&&teacherVisibleContext(r.contextId)&&(data.assessmentContexts??[]).some(c=>c.id===r.contextId&&c.accountId===m.accountId&&c.schoolId===m.schoolId&&c.branchId===m.branchId&&c.status==='published')).map(row=>({tableName:'contextReportSnapshots' as const,row:Object.fromEntries(['id','accountId','schoolId','branchId','version','isDeleted','contextId','academicPeriodId','classId','studentId','configurationRevision','issuedAt','templateId','payload'].filter(k=>row[k]!==undefined).map(k=>[k,row[k]]))}));
  return [...ordinary,...historical];
+}
+
+
+/** Tombstone only the selected unpublished assessment or a draft configuration row. */
+export function planAssessmentDeletion(m:Membership,userId:string,data:PreviewData,cmd:PreviewCommand,previous:PreviewExisting|undefined,now:number):{tableName:PreviewTable;row:Row}[]{
+ const policy=createFinanceAssessmentAccess(m,userId,data,now);
+ const table=cmd.tableName as PreviewTable;
+ if(m.role!=='branch_admin'||!PREVIEW_TABLES.includes(table)||table==='contextScores'||!id(cmd.localId)||!previous||previous.version!==cmd.expectedVersion||Object.keys(cmd.payload).length!==1||cmd.payload.delete!==true)throw Error('Invalid deletion or stale record. Refresh and try again.');
+ const live=(r:Row)=>r.accountId===m.accountId&&r.schoolId===m.schoolId&&r.branchId===m.branchId&&r.isDeleted!==true&&r.active!==false;
+ const row=previous.row;
+ if(!live(row)||row.id!==cmd.localId||!policy.mayRead(table,row))throw Error('Record unavailable.');
+ const contextId=table==='assessmentContexts'?row.id:row.contextId;
+ const contexts=(data.assessmentContexts??[]).filter(r=>live(r)&&r.id===contextId);
+ if(contexts.length!==1)throw Error('Assessment unavailable.');
+ const context=contexts[0];
+ if(!['draft','open','closed'].includes(String(context.status))||context.published===true||(data.contextReportSnapshots??[]).some(r=>live(r)&&r.contextId===contextId))throw Error('Published results cannot be deleted.');
+ if(table!=='assessmentContexts'&&context.status!=='draft')throw Error('Only draft assignments and rules can be removed.');
+ if(table==='assessmentContextSubjects'&&(data.aggregateRuleSets??[]).some(r=>live(r)&&r.contextId===contextId&&r.classId===row.classId&&Array.isArray(r.groups)&&r.groups.some(g=>g&&Array.isArray(g.subjectIds)&&g.subjectIds.includes(row.subjectId))))throw Error('Remove or edit aggregate rules that use this subject first.');
+ const related=table==='assessmentContexts'?PREVIEW_TABLES.filter(t=>t!=='assessmentContexts').flatMap(tableName=>(data[tableName]??[]).filter(r=>live(r)&&r.contextId===contextId).map(row=>({tableName,row}))):[];
+ return [{tableName:table,row},...related];
 }

@@ -63,3 +63,21 @@ export async function prepareFinanceMutation(m:Membership,user:string,data:Finan
  Object.assign(marker.row,{financeRequestFingerprint:fingerprint,financeRequestMembershipId:m.id,financeRequestUserId:user});
  return {rows:staged,replayed:false};
 }
+
+/** Delete unissued dedicated records only; receipt and assignment history stays intact. */
+export function planFinanceDeletion(m:Membership,user:string,data:FinanceData,command:FinanceCommand,fingerprint:string):{rows:FinanceRow[];replayed:boolean}{
+ assertAdmin(m,user);
+ const p=command.payload;
+ if(command.action!=='delete'||!uuid(command.requestId)||!record(p)||!exact(p,['tableName','id','expectedVersion'])||!uuid(p.id)||typeof p.expectedVersion!=='number'||!Number.isSafeInteger(p.expectedVersion)||p.expectedVersion<1||!fingerprint||!['requirementTemplates','studentRequirements'].includes(String(p.tableName)))throw Error('Invalid deletion.');
+ const table=String(p.tableName);
+ const row=(data[table]??[]).find(r=>r.id===p.id&&tenant(m,r));
+ if(!row)throw Error('Record unavailable.');
+ if(row.financeDeleteRequestId===command.requestId){if(row.financeDeleteFingerprint!==fingerprint||row.financeDeleteUserId!==user||row.financeDeleteMembershipId!==m.id)throw Error('Deletion request identity conflict.');return {rows:[],replayed:true};}
+ if(!live(m,row)||row.version!==p.expectedVersion)throw Error('Record changed. Refresh and try again.');
+ const children:FinanceRow[]=[];
+ if(table==='requirementTemplates'){
+   if((data.requirementAssignments??[]).some(r=>tenant(m,r)&&r.templateId===row.id))throw Error('Assigned templates cannot be deleted.');
+   for(const item of data.requirementTemplateItems??[])if(live(m,item)&&item.templateId===row.id)children.push({tableName:'requirementTemplateItems',row:item});
+ }else if((data.studentRequirementReceipts??[]).some(r=>tenant(m,r)&&r.studentRequirementId===row.id))throw Error('This requirement has receipt history. Preserve it and reverse incorrect receipts instead.');
+ return {rows:[{tableName:table,row:{...row,financeDeleteRequestId:command.requestId,financeDeleteFingerprint:fingerprint,financeDeleteUserId:user,financeDeleteMembershipId:m.id}},...children],replayed:false};
+}

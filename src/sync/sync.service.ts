@@ -1,6 +1,6 @@
-import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, type FinanceData } from "./finance-requirements-preview";
+import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, planFinanceDeletion, type FinanceData } from "./finance-requirements-preview";
 import { freezeAssessmentAtOpening, preserveOpeningFreeze, assertFrozenScore, assertFrozenClosure, preparePublication } from './finance-assessment-publication';
-import { PREVIEW_TABLES, PREVIEW_RELATIONS, preparePreviewWrite, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
+import { PREVIEW_TABLES, PREVIEW_RELATIONS, preparePreviewWrite, planAssessmentDeletion, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
 import type { Membership, Row } from "./finance-assessment-access";
 import { normalizeRole } from "../common/roles";
 import { hasVerifiedAccount } from "../auth/authorization-revision";
@@ -303,6 +303,16 @@ export class SyncService {
         const existing=matches[0];
         const previous=existing?{row:this.financeAssessmentPreviewRow(existing),version:existing.version}:undefined;
         const now=Date.now();
+        if(dto.payload.delete===true){
+          let targets:ReturnType<typeof planAssessmentDeletion>;
+          try{targets=planAssessmentDeletion(m,actor.id,data,{...dto,localId},previous,now);}catch(error){throw new ConflictException(error instanceof Error?error.message:"Deletion failed.");}
+          for(const target of targets){
+            const version=Number(target.row.version)+1;
+            const result=await tx.syncRecord.updateMany({where:{accountId,tableName:target.tableName,localId:String(target.row.id),version:version-1,isDeleted:false},data:{version,updatedAt:BigInt(now),isDeleted:true,payload:{...target.row,version,updatedAt:now,isDeleted:true,active:false} as Prisma.InputJsonObject}});
+            if(result.count!==1)throw new ConflictException("Record changed; refresh and try again.");
+          }
+          return {membershipId:m.id,accountId,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records:[]};
+        }
         let row:Row;
         let publication:Row[]=[];
         try {
@@ -365,6 +375,19 @@ export class SyncService {
     try{return await this.prisma.$transaction(async tx=>{
       const m=await this.financeAssessmentPreviewMembership(tx,actor,accountId,dto.membershipId,true);
       const data=await this.financeRequirementsData(tx,m);const now=Date.now();
+      if(dto.action==='delete'){
+        let deletion:ReturnType<typeof planFinanceDeletion>;
+        try{const fingerprint=createHash("sha256").update(JSON.stringify([dto.action,dto.payload])).digest("hex");deletion=planFinanceDeletion(m,actor.id,data,dto,fingerprint);}catch(error){throw new ConflictException(error instanceof Error?error.message:"Deletion failed.");}
+        const merged:Record<string,readonly Row[]>={...data};
+        for(const target of deletion.rows){
+          const version=Number(target.row.version)+1;
+          const row={...target.row,version,updatedAt:now,isDeleted:true,active:false};
+          const result=await tx.syncRecord.updateMany({where:{accountId,tableName:target.tableName,localId:String(target.row.id),version:version-1,isDeleted:false},data:{version,updatedAt:BigInt(now),isDeleted:true,payload:row as Prisma.InputJsonObject}});
+          if(result.count!==1)throw new ConflictException("Record changed; refresh and try again.");
+          merged[target.tableName]=(merged[target.tableName]??[]).map(r=>r.id===target.row.id?row:r);
+        }
+        return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records:financePreviewRows(m,actor.id,merged),replayed:deletion.replayed};
+      }
       let result:Awaited<ReturnType<typeof prepareFinanceMutation>>;
       try{const fingerprint=createHash("sha256").update(JSON.stringify([dto.action,dto.payload])).digest("hex");result=await prepareFinanceMutation(m,actor.id,data,dto,now,randomUUID,fingerprint);}catch(error){throw new ConflictException(error instanceof Error?error.message:"Invalid requirement mutation.");}
       if(Object.values(data).reduce((n,rows)=>n+rows.length,0)+result.rows.length>20000)throw new ConflictException("Requirements preview exceeds branch limit.");
