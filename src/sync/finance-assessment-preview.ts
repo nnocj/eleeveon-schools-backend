@@ -21,7 +21,6 @@ const fields:Record<PreviewTable,readonly string[]>={
 };
 const optionalFields=new Set(['shortName','description','opensAt','closesAt','gradingStructureId','score']);
 const identityKeys=['academicPeriodId','contextId','contextSubjectId','classId','classSubjectId','subjectId','studentId','assessmentStructureItemId'];
-export function previewEnabled(accountId:string,enabled:string|undefined,accounts:string|undefined){return enabled==='true'&&!!accountId&&(accounts??'').split(',').map(s=>s.trim()).filter(Boolean).includes(accountId);}
 export function preparePreviewWrite(m:Membership,userId:string,data:PreviewData,cmd:PreviewCommand,previous:PreviewExisting|undefined,now:number):Row {
  const policy=createFinanceAssessmentAccess(m,userId,data,now);
  if(!PREVIEW_TABLES.includes(cmd.tableName as PreviewTable)||!id(cmd.localId)||!integer(cmd.expectedVersion)||!cmd.payload||typeof cmd.payload!=='object'||Array.isArray(cmd.payload))fail('Invalid preview command');

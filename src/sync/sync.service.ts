@@ -1,6 +1,6 @@
 import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, type FinanceData } from "./finance-requirements-preview";
 import { freezeAssessmentAtOpening, preserveOpeningFreeze, assertFrozenScore, assertFrozenClosure, preparePublication } from './finance-assessment-publication';
-import { PREVIEW_TABLES, PREVIEW_RELATIONS, previewEnabled, preparePreviewWrite, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
+import { PREVIEW_TABLES, PREVIEW_RELATIONS, preparePreviewWrite, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
 import type { Membership, Row } from "./finance-assessment-access";
 import { normalizeRole } from "../common/roles";
 import { hasVerifiedAccount } from "../auth/authorization-revision";
@@ -223,10 +223,10 @@ export class SyncService {
     });
   }
 
-  /** Separate preview route: never grants generic push/pull or production activation. */
+  /** Dedicated route; authenticated account, subscription policy and selected membership remain mandatory. */
   private async financeAssessmentPreviewAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
-    if (dto.accountId !== accountId || !previewEnabled(accountId, process.env.FINANCE_ASSESSMENT_PREVIEW, process.env.FINANCE_ASSESSMENT_PREVIEW_ACCOUNTS)) {
+    if (dto.accountId !== accountId) {
       throw new ForbiddenException("Finance and assessment preview is not available.");
     }
     if (!this.cleanString(dto.membershipId) || !this.cleanString(actor.id)) throw new ForbiddenException("Selected membership required.");
@@ -334,7 +334,6 @@ export class SyncService {
 
   // Dedicated prospectus preview stays isolated from legacy financial balances.
   private async financeRequirementsAccount(actor: AuthUser, dto: FinanceAssessmentPreviewScopeDto, write: boolean) {
-    if (process.env.FINANCE_REQUIREMENTS_PREVIEW !== "true") throw new ForbiddenException("Dedicated requirements preview is not available.");
     return this.financeAssessmentPreviewAccount(actor,dto,write);
   }
 
