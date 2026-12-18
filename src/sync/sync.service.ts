@@ -1,8 +1,11 @@
+import { MATERIAL_FORMAT_VERSION, sameMaterialFile, type MaterialAttachment } from "./documents/material-model";
+import { uploadMaterialBytes, materialDownloadUrl, removeMaterialBytes, type MaterialUploadFile } from "./documents/material-storage";
+import { LESSON_FORMAT_VERSION } from "./documents/lesson-plan";
 import { EXAM_FORMAT_VERSION } from "./documents/exam-layout";
 import { QUESTION_FORMAT_VERSION } from "./documents/question-set";
 import { RICH_FORMAT_VERSION } from "./documents/rich-document";
-import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto } from "./documents/documents.dto";
-import { DOCUMENT_TABLE, DOCUMENT_PAGE_SIZE, uid, uuid, parseGroup, parseCommand, fieldsFor, canAccessGroup, validPeriod, sameGroup, sameTenant, prepareDocument, type DocumentScope, type DocumentGroup, type DocumentCommand, type SchoolDocument, type Relations } from "./documents/document-model";
+import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto, DocumentFileDto } from "./documents/documents.dto";
+import { DOCUMENT_TABLE, DOCUMENT_PAGE_SIZE, uid, uuid, parseGroup, parseCommand, fieldsFor, canAccessGroup, canCreateDocument, readDocumentAttribution, documentAuthorName, DOCUMENT_ATTRIBUTION_VERSION, validPeriod, sameGroup, sameTenant, prepareDocument, type DocumentScope, type DocumentGroup, type DocumentCommand, type SchoolDocument, type Relations } from "./documents/document-model";
 import { isAssessmentDocumentPreference, validAssessmentPreference, assessmentDocumentPreferenceIdentity } from "./assessment-report-preferences";
 import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, planFinanceDeletion, type FinanceData } from "./finance-requirements-preview";
 import { freezeEditedAssessment, preserveOpeningFreeze, assertFrozenScore, preparePublication } from './finance-assessment-publication';
@@ -444,12 +447,31 @@ export class SyncService {
     const group=parseGroup(row);
     const fields=fieldsFor(group.kind,row);
     if(!uuid(row.id)||!uid(row.schoolId)||!uid(row.branchId)||typeof row.createdByUserId!=="string"||typeof row.createdByTeacherId!=="string"||typeof row.updatedByUserId!=="string"||typeof row.createdAt!=="number")throw new ConflictException("Stored document is invalid.");
-    return {...group,...fields,id:row.id,accountId:r.accountId,schoolId:row.schoolId,branchId:row.branchId,createdByUserId:row.createdByUserId,createdByTeacherId:row.createdByTeacherId,updatedByUserId:row.updatedByUserId,createdAt:row.createdAt,updatedAt:Number(r.updatedAt),version:r.version,isDeleted:r.isDeleted||row.isDeleted===true};
+    return {...group,...fields,...readDocumentAttribution(row),id:row.id,accountId:r.accountId,schoolId:row.schoolId,branchId:row.branchId,createdByUserId:row.createdByUserId,createdByTeacherId:row.createdByTeacherId,updatedByUserId:row.updatedByUserId,createdAt:row.createdAt,updatedAt:Number(r.updatedAt),version:r.version,isDeleted:r.isDeleted||row.isDeleted===true};
+  }
+
+  /** Resolve only identities already present on authorised school documents.
+   * Store snapshots on subsequent writes, including after a staff account ends.
+   * Never expose email, telephone or other account details. */
+  private async documentAuthorNames(tx:Prisma.TransactionClient,accountId:string,records:SchoolDocument[],actorId?:string){
+    const ids=new Set<string>();
+    if(actorId)ids.add(actorId);
+    for(const record of records){
+      if(!record.createdByName&&record.createdByUserId)ids.add(record.createdByUserId);
+      if(!record.updatedByName&&record.updatedByUserId)ids.add(record.updatedByUserId);
+    }
+    const rows=ids.size?await tx.appUser.findMany({where:{accountId,id:{in:[...ids]}},select:{id:true,fullName:true}}):[];
+    return new Map(rows.map(row=>[row.id,documentAuthorName(row.fullName)]));
+  }
+  private attributedDocument(record:SchoolDocument,names:Map<string,string>):SchoolDocument{
+    const createdByName=documentAuthorName(record.createdByName)||names.get(record.createdByUserId)||"";
+    const updatedByName=documentAuthorName(record.updatedByName)||names.get(record.updatedByUserId)||"";
+    return {...record,...(createdByName?{createdByName}:{}),...(updatedByName?{updatedByName}:{}),attributionVersion:DOCUMENT_ATTRIBUTION_VERSION};
   }
 
   async documentsFormat(actor:AuthUser,dto:DocumentScopeDto){
     const identity=await this.prisma.$transaction(tx=>this.verifiedDocumentScope(tx,actor,dto,true));
-    return {identity,formatVersion:RICH_FORMAT_VERSION,questionFormatVersion:QUESTION_FORMAT_VERSION,examFormatVersion:EXAM_FORMAT_VERSION};
+    return {identity,formatVersion:RICH_FORMAT_VERSION,questionFormatVersion:QUESTION_FORMAT_VERSION,examFormatVersion:EXAM_FORMAT_VERSION,lessonFormatVersion:LESSON_FORMAT_VERSION,materialFormatVersion:MATERIAL_FORMAT_VERSION};
   }
 
   async documentsRead(actor:AuthUser,dto:DocumentReadDto){
@@ -482,15 +504,58 @@ export class SyncService {
       const unchanged=new Set(unchangedIds);
       const changedIds=page.flatMap(r=>r.localId&&!unchanged.has(r.localId)?[r.localId]:[]);
       const stored=changedIds.length?await tx.syncRecord.findMany({where:{AND:[where,{localId:{in:changedIds}}]},orderBy:{localId:"asc"}}):[];
-      const records=stored.map(r=>this.storedDocument(r)).filter(r=>!r.isDeleted);
+      const loaded=stored.map(r=>this.storedDocument(r)).filter(r=>!r.isDeleted);
+      const names=await this.documentAuthorNames(tx,identity.accountId,loaded);
+      const records=loaded.map(record=>this.attributedDocument(record,names));
       return {identity,group,records,unchangedIds,nextCursor:metadata.length>DOCUMENT_PAGE_SIZE?metadata[DOCUMENT_PAGE_SIZE-1].localId:null};
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+  }
+
+  /** A file can only be uploaded/downloaded for the current stored material,
+   * with its exact current attachment identity and current class-subject access. */
+  private async documentFileAccess(actor:AuthUser,dto:DocumentFileDto,write:boolean){
+    if(!uuid(dto.documentId)||!uuid(dto.attachmentId))throw new BadRequestException("Invalid resource file.");
+    return this.prisma.$transaction(async tx=>{
+      const identity=await this.verifiedDocumentScope(tx,actor,dto,write);
+      const rows=await tx.syncRecord.findMany({where:{accountId:identity.accountId,tableName:DOCUMENT_TABLE,deviceId:"school-documents-v1",localId:dto.documentId,isDeleted:false},take:2});
+      if(rows.length!==1)throw new NotFoundException("Resource is unavailable.");
+      const record=this.storedDocument(rows[0]);
+      if(record.isDeleted||!sameTenant(record,identity)||record.kind!=="material")throw new NotFoundException("Resource is unavailable.");
+      await this.documentRelations(tx,identity,record);
+      const attachment=record.materialInfo?.attachment;
+      if(!attachment||attachment.id!==dto.attachmentId)throw new NotFoundException("Resource file has changed.");
+      return {identity,record,attachment};
+    });
+  }
+  async documentsFileUpload(actor:AuthUser,dto:DocumentFileDto,file:MaterialUploadFile){
+    const access=await this.documentFileAccess(actor,dto,true);
+    await uploadMaterialBytes(access.record,access.attachment,file);
+    // The document might be deleted/replaced during the network transfer.
+    // Recheck authority and the exact attachment before acknowledging.
+    try{
+      const current=await this.documentFileAccess(actor,dto,true);
+      if(!sameMaterialFile(current.attachment,access.attachment))throw new ConflictException("Resource file has changed.");
+    }catch(error){
+      // A concurrent remove/replace may have completed before the upload.
+      // Do not remove on loss of permission alone: the next teacher may need it.
+      try{
+        const rows=await this.prisma.syncRecord.findMany({where:{accountId:access.identity.accountId,tableName:DOCUMENT_TABLE,deviceId:"school-documents-v1",localId:access.record.id,isDeleted:false},take:2});
+        if(rows.length===0||rows.length===1&&!sameMaterialFile(this.storedDocument(rows[0]).materialInfo?.attachment,access.attachment))await removeMaterialBytes(access.record,access.attachment).catch(()=>{});
+      }catch{/* inaccessible obsolete object can be cleaned by storage administration */}
+      throw error;
+    }
+    return {identity:access.identity,documentId:access.record.id,attachment:access.attachment};
+  }
+  async documentsFileDownload(actor:AuthUser,dto:DocumentFileDto){
+    const access=await this.documentFileAccess(actor,dto,false);
+    const url=await materialDownloadUrl(access.record,access.attachment);
+    return {identity:access.identity,documentId:access.record.id,attachment:access.attachment,url};
   }
 
   async documentsWrite(actor:AuthUser,dto:DocumentWriteDto){
     let command:DocumentCommand;
     try{command=parseCommand(dto.command);}catch(error){throw new BadRequestException(error instanceof Error?error.message:"Invalid document action.");}
-    try{return await this.prisma.$transaction(async tx=>{
+    try{const result=await this.prisma.$transaction(async tx=>{
       const identity=await this.verifiedDocumentScope(tx,actor,dto,true);
       const relations=await this.documentRelations(tx,identity,command.group,command.fields.academicPeriodId);
       const matches=await tx.syncRecord.findMany({where:{accountId:identity.accountId,tableName:DOCUMENT_TABLE,localId:command.id},take:2});
@@ -503,18 +568,29 @@ export class SyncService {
       // Safe replay after a lost response; never apply the same mutation twice.
       if(previous&&metadata?.lastMutationId===command.mutationId){
         if(metadata.lastMutationFingerprint!==fingerprint)throw new ConflictException("Document action already used.");
-        return {identity,record:previous};
+        const names=await this.documentAuthorNames(tx,identity.accountId,[previous]);
+        return {identity,record:this.attributedDocument(previous,names),removed:undefined as MaterialAttachment|undefined};
       }
-      if(command.operation==="save"&&!validPeriod(identity,command.fields.academicPeriodId,relations))throw new BadRequestException("Choose an academic period belonging to this branch.");
+      if(!previous&&command.operation==="save"&&!canCreateDocument(identity,command.group,relations))throw new ForbiddenException("Choose an available class subject for a new document.");
+      if(command.operation==="save"&&(!previous||previous.academicPeriodId!==command.fields.academicPeriodId)&&!validPeriod(identity,command.fields.academicPeriodId,relations))throw new BadRequestException("Choose an academic period belonging to this branch.");
       let record:SchoolDocument;
-      try{record=prepareDocument(identity,actor.id,command,previous,Date.now());}catch(error){throw new ConflictException(error instanceof Error?error.message:"Document changed.");}
+      const names=await this.documentAuthorNames(tx,identity.accountId,previous?[previous]:[],actor.id);
+      const attributed=previous?this.attributedDocument(previous,names):undefined;
+      try{record=prepareDocument(identity,actor.id,command,attributed,Date.now(),names.get(actor.id)??"");}catch(error){throw new ConflictException(error instanceof Error?error.message:"Document changed.");}
       const data={version:record.version,updatedAt:BigInt(record.updatedAt),isDeleted:record.isDeleted,payload:{...record,lastMutationId:command.mutationId,lastMutationFingerprint:fingerprint} as Prisma.InputJsonObject};
       if(existing){
         const saved=await tx.syncRecord.updateMany({where:{id:existing.id,version:command.expectedVersion,isDeleted:false},data});
         if(saved.count!==1)throw new ConflictException("This document changed elsewhere.");
       }else await tx.syncRecord.create({data:{...data,accountId:identity.accountId,tableName:DOCUMENT_TABLE,localId:record.id,deviceId:"school-documents-v1"}});
-      return {identity,record};
-    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});}catch(error){
+      const oldFile=previous?.materialInfo?.attachment;
+      const removed=oldFile&&(record.isDeleted||!sameMaterialFile(oldFile,record.materialInfo?.attachment))?oldFile:undefined;
+      return {identity,record,removed};
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    // Storage I/O occurs after the database transaction. Deleted/superseded
+    // descriptors are immediately inaccessible; failed physical cleanup is best effort.
+    if(result.removed)await removeMaterialBytes(result.record,result.removed).catch(()=>{});
+    return {identity:result.identity,record:result.record};
+    }catch(error){
       if(["P2034","P2002"].includes((error as {code?:string})?.code??""))throw new ConflictException("This document changed elsewhere.");
       throw error;
     }

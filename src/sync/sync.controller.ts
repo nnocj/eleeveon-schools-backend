@@ -17,6 +17,8 @@ import {
   Query,
   Req,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
 } from "@nestjs/common";
 
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
@@ -37,7 +39,12 @@ import {
 } from "./dto/sync.dto";
 
 import { SyncService } from "./sync.service";
-import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto } from "./documents/documents.dto";
+import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto, DocumentFileDto } from "./documents/documents.dto";
+
+import { FileInterceptor } from "@nestjs/platform-express";
+import { memoryStorage } from "multer";
+import { MATERIAL_MAX_BYTES } from "./documents/material-model";
+import type { MaterialUploadFile } from "./documents/material-storage";
 
 type AuthenticatedRequest = {
   user: AuthUser;
@@ -123,6 +130,17 @@ export class SyncController {
   @Post("documents/write")
   documentsWrite(@Req() req: AuthenticatedRequest, @Body() dto: DocumentWriteDto) {
     return this.syncService.documentsWrite(req.user, dto);
+  }
+
+  @Post("documents/file/upload")
+  @UseInterceptors(FileInterceptor("file",{storage:memoryStorage(),limits:{files:1,fileSize:MATERIAL_MAX_BYTES,fields:4,fieldSize:256}}))
+  documentsFileUpload(@Req() req:AuthenticatedRequest,@Body() dto:DocumentFileDto,@UploadedFile() file:MaterialUploadFile){
+    return this.syncService.documentsFileUpload(req.user,dto,file);
+  }
+
+  @Post("documents/file/download")
+  documentsFileDownload(@Req() req:AuthenticatedRequest,@Body() dto:DocumentFileDto){
+    return this.syncService.documentsFileDownload(req.user,dto);
   }
 
   @Post("pull")

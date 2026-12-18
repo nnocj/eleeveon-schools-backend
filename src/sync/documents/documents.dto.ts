@@ -26,3 +26,13 @@ export class DocumentWriteDto extends DocumentScopeDto {
  @IsObject()
  command!: Record<string,unknown>;
 }
+
+export class DocumentFileDto extends DocumentScopeDto {
+ @IsString()
+ @MaxLength(36)
+ documentId!: string;
+
+ @IsString()
+ @MaxLength(36)
+ attachmentId!: string;
+}
