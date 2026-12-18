@@ -37,6 +37,7 @@ import {
 } from "./dto/sync.dto";
 
 import { SyncService } from "./sync.service";
+import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto } from "./documents/documents.dto";
 
 type AuthenticatedRequest = {
   user: AuthUser;
@@ -107,6 +108,21 @@ export class SyncController {
   @Post("finance-requirements-preview/write")
   financeRequirementsPreviewWrite(@Req() req: AuthenticatedRequest, @Body() dto: FinanceRequirementsPreviewWriteDto) {
     return this.syncService.financeRequirementsPreviewWrite(req.user, dto);
+  }
+
+  @Post("documents/format")
+  documentsFormat(@Req() req: AuthenticatedRequest, @Body() dto: DocumentScopeDto) {
+    return this.syncService.documentsFormat(req.user, dto);
+  }
+
+  @Post("documents/read")
+  documentsRead(@Req() req: AuthenticatedRequest, @Body() dto: DocumentReadDto) {
+    return this.syncService.documentsRead(req.user, dto);
+  }
+
+  @Post("documents/write")
+  documentsWrite(@Req() req: AuthenticatedRequest, @Body() dto: DocumentWriteDto) {
+    return this.syncService.documentsWrite(req.user, dto);
   }
 
   @Post("pull")

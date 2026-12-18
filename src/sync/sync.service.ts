@@ -1,3 +1,8 @@
+import { EXAM_FORMAT_VERSION } from "./documents/exam-layout";
+import { QUESTION_FORMAT_VERSION } from "./documents/question-set";
+import { RICH_FORMAT_VERSION } from "./documents/rich-document";
+import { DocumentReadDto, DocumentWriteDto, DocumentScopeDto } from "./documents/documents.dto";
+import { DOCUMENT_TABLE, DOCUMENT_PAGE_SIZE, uid, uuid, parseGroup, parseCommand, fieldsFor, canAccessGroup, validPeriod, sameGroup, sameTenant, prepareDocument, type DocumentScope, type DocumentGroup, type DocumentCommand, type SchoolDocument, type Relations } from "./documents/document-model";
 import { isAssessmentDocumentPreference, validAssessmentPreference, assessmentDocumentPreferenceIdentity } from "./assessment-report-preferences";
 import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, planFinanceDeletion, type FinanceData } from "./finance-requirements-preview";
 import { freezeEditedAssessment, preserveOpeningFreeze, assertFrozenScore, preparePublication } from './finance-assessment-publication';
@@ -397,6 +402,122 @@ export class SyncService {
       if(result.rows.length)await tx.syncRecord.createMany({data:result.rows.map(({tableName,row})=>({accountId,tableName,localId:String(row.id),deviceId:"finance-requirements-preview",version:1,updatedAt:BigInt(now),isDeleted:false,payload:row as Prisma.InputJsonObject}))});
       return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records,replayed:result.replayed};
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});}catch(error){if(["P2034","P2002"].includes((error as {code?:string})?.code??""))throw new ConflictException("Concurrent requirement update; retry the same request after reconciliation.");throw error;}
+  }
+
+  /** Documents are a dedicated, bounded school-owned SyncRecord namespace.
+   * The existing normal pull/push registries intentionally do not expose it. */
+  private async verifiedDocumentScope(tx: Prisma.TransactionClient, actor: AuthUser, dto: DocumentScopeDto, write: boolean): Promise<DocumentScope> {
+    const accountId=this.requireActorAccount(actor,dto.accountId);
+    if(!accountId||dto.accountId!==accountId||!actor.id||!uid(dto.membershipId))throw new ForbiddenException("Documents are unavailable for this session.");
+    const m=await tx.userMembership.findFirst({where:{id:dto.membershipId,accountId,userId:actor.id,active:true,status:"active",endedAt:null,suspendedAt:null,user:{active:true,accountId},account:{status:"active"}}});
+    const role=normalizeRole(m?.role);
+    if(!m||!m.schoolId||!m.branchId||(role!=="branch_admin"&&role!=="teacher")||(role==="teacher"&&!m.teacherId))throw new ForbiddenException("Documents are unavailable for this workspace.");
+    const selectedActor:AuthUser={...actor,role,activeRole:role,activeMembershipId:m.id};
+    if(write)await this.syncPolicy.assertCanPush(selectedActor,accountId);else await this.syncPolicy.assertCanPull(selectedActor,accountId);
+    return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role,teacherId:role==="teacher"?(m.teacherId??""):""};
+  }
+
+  private async documentRelations(tx:Prisma.TransactionClient,scope:DocumentScope,group:DocumentGroup,periodId?:string):Promise<Relations>{
+    const where={accountId:scope.accountId,AND:[{payload:{path:["schoolId"],equals:scope.schoolId}},{payload:{path:["branchId"],equals:scope.branchId}}]};
+    // Only fetch relations for the requested class and subject; no student data.
+    const stored=await tx.syncRecord.findMany({where:{...where,OR:[
+      {tableName:"classes",localId:group.classId},{tableName:"subjects",localId:group.subjectId},
+      {tableName:"classSubjects",AND:[{payload:{path:["classId"],equals:group.classId}},{payload:{path:["subjectId"],equals:group.subjectId}}]},
+      {tableName:"schoolBranchSettings"},...(periodId?[{tableName:"academicPeriods",localId:periodId}]:[])
+    ]},take:2001});
+    if(stored.length>2000)throw new ConflictException("Too many matching academic records.");
+    const result:Relations={classes:[],subjects:[],classSubjects:[],academicPeriods:[],schoolBranchSettings:[]};
+    const seen=new Set<string>();
+    for(const r of stored){
+      const key=r.tableName+":"+r.localId;
+      if(seen.has(key))throw new ConflictException("Duplicate academic records.");
+      seen.add(key);
+      const rows=result[r.tableName as keyof Relations];
+      if(rows)rows.push(this.financeAssessmentPreviewRow(r));
+    }
+    if(!canAccessGroup(scope,group,result))throw new ForbiddenException("You do not have access to this class subject.");
+    return result;
+  }
+
+  private storedDocument(r:{localId:string|null;accountId:string;payload:unknown;version:number;updatedAt:bigint;isDeleted:boolean}):SchoolDocument{
+    const row=this.financeAssessmentPreviewRow(r);
+    const group=parseGroup(row);
+    const fields=fieldsFor(group.kind,row);
+    if(!uuid(row.id)||!uid(row.schoolId)||!uid(row.branchId)||typeof row.createdByUserId!=="string"||typeof row.createdByTeacherId!=="string"||typeof row.updatedByUserId!=="string"||typeof row.createdAt!=="number")throw new ConflictException("Stored document is invalid.");
+    return {...group,...fields,id:row.id,accountId:r.accountId,schoolId:row.schoolId,branchId:row.branchId,createdByUserId:row.createdByUserId,createdByTeacherId:row.createdByTeacherId,updatedByUserId:row.updatedByUserId,createdAt:row.createdAt,updatedAt:Number(r.updatedAt),version:r.version,isDeleted:r.isDeleted||row.isDeleted===true};
+  }
+
+  async documentsFormat(actor:AuthUser,dto:DocumentScopeDto){
+    const identity=await this.prisma.$transaction(tx=>this.verifiedDocumentScope(tx,actor,dto,true));
+    return {identity,formatVersion:RICH_FORMAT_VERSION,questionFormatVersion:QUESTION_FORMAT_VERSION,examFormatVersion:EXAM_FORMAT_VERSION};
+  }
+
+  async documentsRead(actor:AuthUser,dto:DocumentReadDto){
+    let group:DocumentGroup;
+    const known=new Map<string,number>();
+    try{
+      group=parseGroup(dto.group);
+      if(dto.afterId!==undefined&&!uuid(dto.afterId))throw Error("Invalid document cursor.");
+      if(dto.knownVersions!==undefined){
+        const entries=Object.entries(dto.knownVersions);
+        if(entries.length>1000)throw Error("Too many cached document versions.");
+        for(const [id,version] of entries){
+          if(!uuid(id)||typeof version!=="number"||!Number.isSafeInteger(version)||version<1)throw Error("Invalid cached document version.");
+          known.set(id,version);
+        }
+      }
+    }catch(error){throw new BadRequestException(error instanceof Error?error.message:"Invalid group.");}
+    return this.prisma.$transaction(async tx=>{
+      const identity=await this.verifiedDocumentScope(tx,actor,dto,false);
+      await this.documentRelations(tx,identity,group);
+      const where:Prisma.SyncRecordWhereInput={accountId:identity.accountId,tableName:DOCUMENT_TABLE,deviceId:"school-documents-v1",isDeleted:false,localId:{not:null,...(dto.afterId?{gt:dto.afterId}:{})},AND:[
+        {payload:{path:["schoolId"],equals:identity.schoolId}},{payload:{path:["branchId"],equals:identity.branchId}},
+        {payload:{path:["classId"],equals:group.classId}},{payload:{path:["subjectId"],equals:group.subjectId}},{payload:{path:["kind"],equals:group.kind}}
+      ]};
+      // On repeated visits, fetch only small indexed identities/versions from
+      // Supabase first; do not transfer the unchanged image/document payloads.
+      const metadata=await tx.syncRecord.findMany({where,select:{localId:true,version:true},orderBy:{localId:"asc"},take:DOCUMENT_PAGE_SIZE+1});
+      const page=metadata.slice(0,DOCUMENT_PAGE_SIZE);
+      const unchangedIds=page.filter(r=>r.localId&&known.get(r.localId)===r.version).map(r=>r.localId!);
+      const unchanged=new Set(unchangedIds);
+      const changedIds=page.flatMap(r=>r.localId&&!unchanged.has(r.localId)?[r.localId]:[]);
+      const stored=changedIds.length?await tx.syncRecord.findMany({where:{AND:[where,{localId:{in:changedIds}}]},orderBy:{localId:"asc"}}):[];
+      const records=stored.map(r=>this.storedDocument(r)).filter(r=>!r.isDeleted);
+      return {identity,group,records,unchangedIds,nextCursor:metadata.length>DOCUMENT_PAGE_SIZE?metadata[DOCUMENT_PAGE_SIZE-1].localId:null};
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+  }
+
+  async documentsWrite(actor:AuthUser,dto:DocumentWriteDto){
+    let command:DocumentCommand;
+    try{command=parseCommand(dto.command);}catch(error){throw new BadRequestException(error instanceof Error?error.message:"Invalid document action.");}
+    try{return await this.prisma.$transaction(async tx=>{
+      const identity=await this.verifiedDocumentScope(tx,actor,dto,true);
+      const relations=await this.documentRelations(tx,identity,command.group,command.fields.academicPeriodId);
+      const matches=await tx.syncRecord.findMany({where:{accountId:identity.accountId,tableName:DOCUMENT_TABLE,localId:command.id},take:2});
+      if(matches.length>1)throw new ConflictException("Duplicate document identity.");
+      const existing=matches[0];
+      const previous=existing?this.storedDocument(existing):undefined;
+      if(previous&&(!sameTenant(previous,identity)||!sameGroup(previous,command.group)))throw new ForbiddenException("Document outside this workspace.");
+      const fingerprint=createHash("sha256").update(JSON.stringify([actor.id,command])).digest("hex");
+      const metadata=existing?.payload as Record<string,unknown>|undefined;
+      // Safe replay after a lost response; never apply the same mutation twice.
+      if(previous&&metadata?.lastMutationId===command.mutationId){
+        if(metadata.lastMutationFingerprint!==fingerprint)throw new ConflictException("Document action already used.");
+        return {identity,record:previous};
+      }
+      if(command.operation==="save"&&!validPeriod(identity,command.fields.academicPeriodId,relations))throw new BadRequestException("Choose an academic period belonging to this branch.");
+      let record:SchoolDocument;
+      try{record=prepareDocument(identity,actor.id,command,previous,Date.now());}catch(error){throw new ConflictException(error instanceof Error?error.message:"Document changed.");}
+      const data={version:record.version,updatedAt:BigInt(record.updatedAt),isDeleted:record.isDeleted,payload:{...record,lastMutationId:command.mutationId,lastMutationFingerprint:fingerprint} as Prisma.InputJsonObject};
+      if(existing){
+        const saved=await tx.syncRecord.updateMany({where:{id:existing.id,version:command.expectedVersion,isDeleted:false},data});
+        if(saved.count!==1)throw new ConflictException("This document changed elsewhere.");
+      }else await tx.syncRecord.create({data:{...data,accountId:identity.accountId,tableName:DOCUMENT_TABLE,localId:record.id,deviceId:"school-documents-v1"}});
+      return {identity,record};
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});}catch(error){
+      if(["P2034","P2002"].includes((error as {code?:string})?.code??""))throw new ConflictException("This document changed elsewhere.");
+      throw error;
+    }
   }
 
   async push(actor: AuthUser, dto: PushSyncDto) {
