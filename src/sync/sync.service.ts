@@ -1,6 +1,6 @@
 import { isAssessmentDocumentPreference, validAssessmentPreference, assessmentDocumentPreferenceIdentity } from "./assessment-report-preferences";
 import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, planFinanceDeletion, type FinanceData } from "./finance-requirements-preview";
-import { freezeAssessmentAtOpening, preserveOpeningFreeze, assertFrozenScore, assertFrozenClosure, preparePublication } from './finance-assessment-publication';
+import { freezeEditedAssessment, preserveOpeningFreeze, assertFrozenScore, preparePublication } from './finance-assessment-publication';
 import { PREVIEW_TABLES, PREVIEW_RELATIONS, preparePreviewWrite, planAssessmentDeletion, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
 import type { Membership, Row } from "./finance-assessment-access";
 import { normalizeRole } from "../common/roles";
@@ -323,8 +323,7 @@ export class SyncService {
           } else {
             row=preparePreviewWrite(m,actor.id,data,{...dto,localId},previous,now);
             if(dto.tableName==='assessmentContexts') {
-              row=row.status==='open'&&previous?.row.status==='draft'?{...row,frozenAssessment:freezeAssessmentAtOpening(m,data,row,now)}:preserveOpeningFreeze(row,previous?.row);
-              if(row.status==='closed') assertFrozenClosure(m,data,row);
+              row=row.status==='open'&&previous?.row.status==='draft'?{...row,frozenAssessment:freezeEditedAssessment(m,data,row,previous?.row,now)}:preserveOpeningFreeze(row,previous?.row);
             } else if(dto.tableName==='contextScores') assertFrozenScore(m,data,row);
           }
         }

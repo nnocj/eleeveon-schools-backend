@@ -66,7 +66,7 @@ export function freezeAssessmentAtOpening(m:Membership,data:PreviewData,ctx:Row,
  if(canonical(f).length>2_000_000)throw Error('Frozen assessment exceeds preview size limit.');return structuredClone(f);
 }
 function frozen(ctx:Row):FrozenAssessment|undefined{const f=ctx.frozenAssessment as FrozenAssessment|undefined;if(!f)return;if(f.format!==FORMAT||f.revision!==ctx.revision||!Array.isArray(f.records)||!f.data||!Number.isSafeInteger(f.openedAt))throw Error('Invalid frozen assessment; reconcile before proceeding.');return f;}
-export function preserveOpeningFreeze(row:Row,previous?:Row){const f=previous&&frozen(previous);return f?{...row,frozenAssessment:f}:row;}
+export function preserveOpeningFreeze(row:Row,previous?:Row){if(previous&&row.revision===previous.revision)return previous.frozenAssessment?{...row,frozenAssessment:previous.frozenAssessment}:row;const f=previous&&frozen(previous);return f?{...row,frozenAssessment:{...f,revision:Number(row.revision)}}:row;}
 /** Score entry still checks current authorization/enrollment via preparePreviewWrite. Freeze adds historical candidate and definition consistency. */
 export function assertFrozenScore(m:Membership,data:PreviewData,row:Row){
  const ctx=scoped(m,data,'assessmentContexts').find(c=>c.id===row.contextId);if(!ctx)throw Error('Assessment unavailable.');const f=frozen(ctx);if(!f)return; // older gated preview sessions remain usable but cannot be published
@@ -91,10 +91,31 @@ function publicationReports(m:Membership,data:PreviewData,ctx:Row,f:FrozenAssess
  f=resolveFrozenStudentIdentities(m,data,f);
  const scores=scoped(m,data,'contextScores').filter(r=>r.contextId===ctx.id&&r.academicPeriodId===ctx.academicPeriodId).map(row=>({tableName:'contextScores',row}));
  const result=reports(f,m,{...contextRow(ctx),status:'published'},scores);
- if(!result.length||result.some(r=>!r.rows.length||r.rows.some(s=>s.results.some(x=>x.status==='incomplete'||x.status==='complete'&&x.gradingStructureId&&!x.grade))))throw Error('Complete or explicitly mark every applicable subject before closing or publishing.');
+ if(!result.length||result.some(r=>!r.rows.length||r.rows.some(s=>s.results.some(x=>x.status==='incomplete'||x.status==='complete'&&x.gradingStructureId&&!x.grade))))throw Error('Complete or mark every applicable subject before publishing.');
  return result;
 }
-export function assertFrozenClosure(m:Membership,data:PreviewData,ctx:Row){const f=frozen(ctx);if(f)publicationReports(m,data,ctx,f);}
+// Closing entry is only a status change. Publication retains the completeness checks.
+export function assertFrozenClosure(_m:Membership,_data:PreviewData,_ctx:Row){}
+export function freezeEditedAssessment(m:Membership,data:PreviewData,row:Row,previous:Row|undefined,now:number):FrozenAssessment{
+ const next=freezeAssessmentAtOpening(m,data,row,now);
+ const old=previous&&frozen(previous);
+ const scores=scoped(m,data,'contextScores').filter(s=>s.contextId===row.id&&s.academicPeriodId===row.academicPeriodId);
+ const amended={...data,assessmentContexts:(data.assessmentContexts??[]).map(c=>c.id===row.id?{...row,frozenAssessment:next}:c)};
+ for(const score of scores){
+  const a=next.records.find(r=>r.tableName==='assessmentContextSubjects'&&r.row.id===score.contextSubjectId)?.row;
+  if(!a||a.classId!==score.classId||a.classSubjectId!==score.classSubjectId||a.subjectId!==score.subjectId)throw Error('Keep the subject assignments that have saved scores.');
+  if(old){
+   const past=old.records.find(r=>r.tableName==='assessmentContextSubjects'&&r.row.id===score.contextSubjectId)?.row;
+   if(!past||['assessmentStructureId','gradingStructureId','candidateMode'].some(k=>past[k]!==a[k]))throw Error('Keep the assessment and grading rules for subjects with saved scores.');
+   const select=(f:FrozenAssessment)=>({structures:f.data.structures.filter(s=>s.id===a.assessmentStructureId),items:f.data.items.filter(i=>i.assessmentStructureId===a.assessmentStructureId),gradeRules:f.data.gradeRules.filter(r=>(r.gradingStructureId??r.gradingSystemId)===a.gradingStructureId)});
+   if(canonical(select(old))!==canonical(select(next)))throw Error('The assessment or grading rules for saved scores have changed. Restore those rules before reopening.');
+  }
+  assertFrozenScore(m,amended,score);
+  const item=next.data.items.find(i=>i.id===score.assessmentStructureItemId);
+  if(score.status==='scored'&&(!item||typeof score.score!=='number'||typeof item.maxScore!=='number'||score.score<0||score.score>item.maxScore))throw Error('A saved score is outside the current assessment range.');
+ }
+ return next;
+}
 export function preparePublication(m:Membership,data:PreviewData,cmd:PreviewCommand,previous:PreviewExisting|undefined,now:number,newId:()=>string){
  if(m.role!=='branch_admin'||!previous||!live(previous.row,m)||previous.row.id!==cmd.localId||previous.version!==cmd.expectedVersion||previous.row.status!=='closed'||cmd.payload.status!=='published'||cmd.tableName!=='assessmentContexts')throw Error('Only a closed assessment may be published by Branch Admin.');
  const ctx=previous.row,opening=frozen(ctx);if(!opening)throw Error('This assessment predates frozen configuration and cannot be published in this preview.');const f=resolveFrozenStudentIdentities(m,data,opening);
