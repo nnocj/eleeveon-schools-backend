@@ -1,3 +1,4 @@
+import { isAssessmentDocumentPreference, validAssessmentPreference, assessmentDocumentPreferenceIdentity } from "./assessment-report-preferences";
 import { FINANCE_PREVIEW_TABLES, FINANCE_RELATIONS, financePreviewRows, prepareFinanceMutation, planFinanceDeletion, type FinanceData } from "./finance-requirements-preview";
 import { freezeAssessmentAtOpening, preserveOpeningFreeze, assertFrozenScore, assertFrozenClosure, preparePublication } from './finance-assessment-publication';
 import { PREVIEW_TABLES, PREVIEW_RELATIONS, preparePreviewWrite, planAssessmentDeletion, visiblePreviewRows, type PreviewData } from "./finance-assessment-preview";
@@ -3259,7 +3260,9 @@ export class SyncService {
       record.tableName,
     );
     const cloudId = this.cleanString(record.cloudId);
-    const deviceId = this.cleanString(record.deviceId);
+    const preference = record.tableName === "reportCardTemplateSettings" && isAssessmentDocumentPreference(record.payload);
+    // Stable cross-device identity; a unique device key also prevents concurrent duplicate creation.
+    const deviceId = preference ? "assessment-document-preferences" : this.cleanString(record.deviceId);
     const now = Date.now();
     const updatedAt = BigInt(Number(record.updatedAt || now));
 
@@ -3291,6 +3294,14 @@ export class SyncService {
     if (existing) {
       if (existing.accountId !== accountId) {
         throw new Error("This synced record belongs to another account. Please clear local app data and sign in again.");
+      }
+
+      const storedPreference = existing.tableName === "reportCardTemplateSettings" &&
+        isAssessmentDocumentPreference(existing.payload);
+      if ((preference || storedPreference) &&
+          (!preference || !storedPreference || existing.localId !== storedLocalId ||
+           assessmentDocumentPreferenceIdentity(existing.payload) !== assessmentDocumentPreferenceIdentity(payload))) {
+        throw new ForbiddenException("Assessment document settings cannot change their identity.");
       }
 
       const incomingVersion = Number(record.version || 1);
@@ -3373,7 +3384,8 @@ export class SyncService {
                 args.localId,
                 args.tableName,
               ),
-        ...(args.deviceId ? { deviceId: args.deviceId } : {}),
+        ...(args.deviceId && !(args.tableName === "reportCardTemplateSettings" &&
+          isAssessmentDocumentPreference(args.payload)) ? { deviceId: args.deviceId } : {}),
       },
       orderBy: { createdAt: "desc" },
     });
@@ -3997,6 +4009,42 @@ export class SyncService {
       tableName,
       record.payload,
     );
+
+    if (tableName === "reportCardTemplateSettings") {
+      const incomingPreference = isAssessmentDocumentPreference(record.payload);
+      const existing = await this.prisma.syncRecord.findFirst({ where: {
+        accountId, tableName, localId: record.localId,
+        payload: { path: ["reportType"], equals: "assessment_document_preferences" },
+      } });
+      if (existing && !incomingPreference) {
+        throw new ForbiddenException("Assessment document settings cannot change their identity.");
+      }
+      if (incomingPreference) {
+        if (!validAssessmentPreference(record.payload, record.localId, Boolean(record.isDeleted))) {
+          throw new BadRequestException("Invalid assessment document settings.");
+        }
+        const p = record.payload;
+        const memberships = await this.prisma.userMembership.findMany({ where: {
+          accountId, userId: actor.id, schoolId: p.schoolId, branchId: p.branchId,
+          active: true, status: "active", endedAt: null, suspendedAt: null,
+          ...(actor.activeMembershipId ? { id: actor.activeMembershipId } : {}),
+          user: { active: true, accountId }, account: { status: "active" },
+        } });
+        if (!memberships.some(m => normalizeRole(m.role) === "branch_admin") ||
+            normalizeRole(actor.role) !== "branch_admin") {
+          throw new ForbiddenException("Only the branch administrator can configure assessment documents.");
+        }
+        const metadata = p.metadata;
+        const context = await this.prisma.syncRecord.findFirst({ where: {
+          accountId, tableName: "assessmentContexts", localId: metadata.contextId,
+        }, orderBy: { updatedAt: "desc" } });
+        const c = context?.payload as Record<string,unknown> | undefined;
+        if (!c || c.accountId !== accountId || c.schoolId !== p.schoolId || c.branchId !== p.branchId ||
+            c.academicPeriodId !== metadata.periodId) {
+          throw new BadRequestException("Assessment settings do not match the selected assessment.");
+        }
+      }
+    }
 
     await this.assertActorTenantAccess(
       actor,

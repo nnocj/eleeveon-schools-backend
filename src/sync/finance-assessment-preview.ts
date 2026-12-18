@@ -77,12 +77,55 @@ export function preparePreviewWrite(m:Membership,userId:string,data:PreviewData,
  }
  return row;
 }
+/** Read-only projection for a teacher's own published subject. Never grants
+ * access to full-class snapshots or sends the other subjects/aggregates. */
+export function publishedSubjectPreviewRows(m:Membership,userId:string,data:PreviewData,now:number) {
+ if(m.role!=='teacher')return [];
+ const policy=createFinanceAssessmentAccess(m,userId,data,now);
+ const live=(r:Row)=>r.accountId===m.accountId&&r.schoolId===m.schoolId&&r.branchId===m.branchId&&r.isDeleted!==true&&r.active!==false;
+ const rows=(t:keyof PreviewData)=>(data[t]??[]).filter(live);
+ const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
+ const out:{tableName:'publishedSubjectBroadsheets';row:Row}[]=[];
+ for(const a of rows('assessmentContextSubjects')){
+  if(!policy.mayRead('assessmentContextSubjects',a))continue;
+  const subjects=rows('classSubjects').filter(c=>c.id===a.classSubjectId&&c.classId===a.classId&&c.subjectId===a.subjectId&&(!c.academicPeriodId||c.academicPeriodId===a.academicPeriodId));
+  if(subjects.length!==1||subjects[0].teacherId!==m.teacherId)continue;
+  const contexts=rows('assessmentContexts').filter(c=>c.id===a.contextId&&c.academicPeriodId===a.academicPeriodId&&c.status==='published');
+  if(contexts.length!==1)continue;
+  if(rows('assessmentContextSubjects').filter(r=>r.contextId===a.contextId&&r.classId===a.classId&&r.academicPeriodId===a.academicPeriodId&&r.subjectId===a.subjectId).length!==1)continue;
+  const context=contexts[0];
+  const cohort=rows('contextReportSnapshots').filter(s=>s.contextId===a.contextId&&s.classId===a.classId&&s.academicPeriodId===a.academicPeriodId);
+  const first=cohort[0], p=first?.payload as Row|undefined;
+  if(!p||p.format!=='eleeveon-published-assessment-v1'||p.cohortSize!==cohort.length||!cohort.length||!Number.isSafeInteger(first.issuedAt)||Number(first.issuedAt)<=0||!Array.isArray(p.subjectLabels)||typeof p.className!=='string'||typeof p.periodName!=='string')continue;
+  const labels=(p.subjectLabels as Row[]).filter(l=>l?.id===a.subjectId);
+  if(labels.length!==1||typeof labels[0].name!=='string')continue;
+  const candidates:Row[]=[];const seen=new Set<unknown>();let valid=true;
+  for(const snapshot of cohort){
+   const x=snapshot.payload as Row|undefined, student=x?.row as Row|undefined;
+   if(!x||!student||x.format!==p.format||x.cohortSize!==p.cohortSize||x.className!==p.className||x.periodName!==p.periodName||!same(x.subjectLabels,p.subjectLabels)||snapshot.configurationRevision!==context.revision||snapshot.issuedAt!==first.issuedAt||typeof snapshot.studentId!=='string'||!snapshot.studentId||seen.has(snapshot.studentId)||student.studentId!==snapshot.studentId||!Array.isArray(student.results)){valid=false;break;}
+   seen.add(snapshot.studentId);
+   const results=(student.results as Row[]).filter(r=>r?.subjectId===a.subjectId);
+   if(results.length!==1){valid=false;break;}
+   const r=results[0];if(r.status==='not-applicable')continue;
+   // Recheck the existing subject/candidate policy; do not emit a partial
+   // cohort (which would produce misleading class statistics/ranks).
+   if(!policy.mayRead('contextSubjectResults',{...a,contextSubjectId:a.id,studentId:snapshot.studentId})||!['complete','incomplete','absent','exempt'].includes(String(r.status))||r.status==='complete'&&(typeof r.percentage!=='number'||!Number.isFinite(r.percentage)||r.percentage<0||r.percentage>100)){valid=false;break;}
+   candidates.push({studentId:snapshot.studentId,name:typeof student.name==='string'?student.name:'',admissionNumber:typeof student.admissionNumber==='string'?student.admissionNumber:'',
+    result:{subjectId:a.subjectId,status:r.status,...(r.status==='complete'?{percentage:r.percentage,grade:typeof r.grade==='string'?r.grade:undefined,remark:typeof r.remark==='string'?r.remark:undefined}:{})}});
+  }
+  if(!valid||!candidates.length)continue;
+  out.push({tableName:'publishedSubjectBroadsheets',row:{id:a.id,accountId:m.accountId,schoolId:m.schoolId,branchId:m.branchId,contextId:a.contextId,classId:a.classId,classSubjectId:a.classSubjectId,subjectId:a.subjectId,academicPeriodId:a.academicPeriodId,configurationRevision:context.revision,
+   issuedAt:first.issuedAt,className:p.className,periodName:p.periodName,subjectName:labels[0].name,candidates,cohortSize:candidates.length}});
+ }
+ return out;
+}
+
 export function visiblePreviewRows(m:Membership,userId:string,data:PreviewData,now:number){
  const policy=createFinanceAssessmentAccess(m,userId,data,now);
  const teacherVisibleContext=(contextId:unknown)=>(data.assessmentContexts??[]).some(c=>c.id===contextId&&c.accountId===m.accountId&&c.schoolId===m.schoolId&&c.branchId===m.branchId&&c.isDeleted!==true&&c.active!==false&&['open','closed','published'].includes(String(c.status)));
  const ordinary=PREVIEW_TABLES.flatMap(tableName=>(data[tableName]??[]).filter(r=>r.isDeleted!==true&&policy.mayRead(tableName,r)&&(m.role!=='teacher'||teacherVisibleContext(tableName==='assessmentContexts'?r.id:r.contextId))).map(r=>({tableName,row:Object.fromEntries(['id','accountId','schoolId','branchId','version','createdAt','updatedAt','isDeleted',...fields[tableName]].filter(k=>r[k]!==undefined).map(k=>[k,r[k]]))})));
  const historical=(data.contextReportSnapshots??[]).filter(r=>r.isDeleted!==true&&policy.mayRead('contextReportSnapshots',r)&&teacherVisibleContext(r.contextId)&&(data.assessmentContexts??[]).some(c=>c.id===r.contextId&&c.accountId===m.accountId&&c.schoolId===m.schoolId&&c.branchId===m.branchId&&c.status==='published')).map(row=>({tableName:'contextReportSnapshots' as const,row:Object.fromEntries(['id','accountId','schoolId','branchId','version','isDeleted','contextId','academicPeriodId','classId','studentId','configurationRevision','issuedAt','templateId','payload'].filter(k=>row[k]!==undefined).map(k=>[k,row[k]]))}));
- return [...ordinary,...historical];
+ return [...ordinary,...historical,...publishedSubjectPreviewRows(m,userId,data,now)];
 }
 
 
