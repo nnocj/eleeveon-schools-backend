@@ -4024,16 +4024,21 @@ export class SyncService {
           throw new BadRequestException("Invalid assessment document settings.");
         }
         const p = record.payload;
+        // Resolve the actual branch membership from the authenticated user.
+        // A multi-role token's default role may differ from the portal in use.
         const memberships = await this.prisma.userMembership.findMany({ where: {
           accountId, userId: actor.id, schoolId: p.schoolId, branchId: p.branchId,
           active: true, status: "active", endedAt: null, suspendedAt: null,
-          ...(actor.activeMembershipId ? { id: actor.activeMembershipId } : {}),
           user: { active: true, accountId }, account: { status: "active" },
         } });
-        if (!memberships.some(m => normalizeRole(m.role) === "branch_admin") ||
-            normalizeRole(actor.role) !== "branch_admin") {
+        const admin = memberships.find(m => normalizeRole(m.role) === "branch_admin");
+        if (!admin) {
           throw new ForbiddenException("Only the branch administrator can configure assessment documents.");
         }
+        const selectedActor: AuthUser = {
+          ...actor, role: "branch_admin", activeRole: "branch_admin", activeMembershipId: admin.id,
+        };
+        await this.syncPolicy.assertCanPush(selectedActor, accountId);
         const metadata = p.metadata;
         const context = await this.prisma.syncRecord.findFirst({ where: {
           accountId, tableName: "assessmentContexts", localId: metadata.contextId,
@@ -4043,6 +4048,8 @@ export class SyncService {
             c.academicPeriodId !== metadata.periodId) {
           throw new BadRequestException("Assessment settings do not match the selected assessment.");
         }
+        await this.assertActorTenantAccess(selectedActor, tableName, p, record.localId);
+        return;
       }
     }
 
