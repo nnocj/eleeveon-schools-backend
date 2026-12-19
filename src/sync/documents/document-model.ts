@@ -1,7 +1,8 @@
+import {validatePageLayout,legacyPageLayout,columnsFit,type PageLayout} from "./page-layout";
 import { validateMaterialInfo, type MaterialInfo } from "./material-model";
 import { validateLessonPlan, lessonPlanPlainText, type LessonPlan } from "./lesson-plan";
 import { validateQuestionSet, questionSetPlainText, usesExamFormat, type QuestionSet } from "./question-set";
-import { validateRichDocument, richPlainText, type RichDocument } from "./rich-document";
+import { RICH_FORMAT_VERSION, validateRichDocument, richPlainText, type RichDocument } from "./rich-document";
 /** School-owned document foundation. Keep protocol helpers identical on both sides. */
 export const DOCUMENT_KINDS = ["test","lesson_note","material","question_bank"] as const;
 export type DocumentKind = typeof DOCUMENT_KINDS[number];
@@ -11,9 +12,9 @@ export const DOCUMENT_PAGE_SIZE = 25;
 export const DOCUMENT_TABLE = "schoolDocuments";
 export type DocumentGroup = {classId:string;subjectId:string;kind:DocumentKind};
 export type DocumentScope = {accountId:string;schoolId:string;branchId:string;membershipId:string;role:"branch_admin"|"teacher";teacherId:string};
-export type DocumentFields = {title:string;academicPeriodId:string;category:string;body:string;url:string;archived:boolean;richContent?:RichDocument;questionSet?:QuestionSet;lessonPlan?:LessonPlan;materialInfo?:MaterialInfo};
+export type DocumentFields = {title:string;academicPeriodId:string;category:string;body:string;url:string;archived:boolean;richContent?:RichDocument;questionSet?:QuestionSet;lessonPlan?:LessonPlan;materialInfo?:MaterialInfo;pageLayout?:PageLayout};
 export type SchoolDocument = DocumentGroup & DocumentFields & {id:string;accountId:string;schoolId:string;branchId:string;createdByUserId:string;createdByTeacherId:string;updatedByUserId:string;createdAt:number;updatedAt:number;version:number;isDeleted:boolean;createdByName?:string;updatedByName?:string;attributionVersion?:number};
-export type DocumentCommand = {id:string;mutationId:string;expectedVersion:number;group:DocumentGroup;operation:"save"|"delete";fields:DocumentFields};
+export type DocumentCommand = {id:string;mutationId:string;expectedVersion:number;group:DocumentGroup;operation:"save"|"delete";fields:DocumentFields;richFormatVersion?:number};
 export type DocumentReadResponse = {identity:DocumentScope;group:DocumentGroup;records:SchoolDocument[];nextCursor:string|null;unchangedIds?:string[]};
 export type DocumentWriteResponse = {identity:DocumentScope;record:SchoolDocument};
 export const str=(v:unknown)=>typeof v==="string"?v.trim():"";
@@ -76,13 +77,17 @@ export function fieldsFor(kind:DocumentKind,raw:unknown):DocumentFields {
  const richContent=v.richContent===undefined?undefined:validateRichDocument(v.richContent);
  const questionSet=v.questionSet===undefined?undefined:validateQuestionSet(v.questionSet);
  const lessonPlan=v.lessonPlan===undefined?undefined:validateLessonPlan(v.lessonPlan);
+ const pageLayout=v.pageLayout===undefined?undefined:validatePageLayout(v.pageLayout);
  const materialInfo=v.materialInfo===undefined?undefined:validateMaterialInfo(v.materialInfo);
  if(materialInfo&&kind!=="material")fail("Invalid teaching material content.");
  if(lessonPlan&&(kind!=="lesson_note"||richContent||questionSet))fail("Invalid structured lesson content.");
  if(questionSet&&(kind!=="test"&&kind!=="question_bank"||richContent))fail("Invalid structured test content.");
  if(kind==="question_bank"&&!questionSet)fail("Add a question collection.");
+ const effective=pageLayout??legacyPageLayout(questionSet?.layout);
+ const documents=[...(richContent?[richContent]:[]),...(questionSet?.sections.flatMap(s=>s.questions.map(q=>q.prompt))??[]),...(lessonPlan?.sections.map(s=>s.content)??[])];
+ if(documents.some(doc=>doc.blocks.some(b=>b.type==="layout_break"&&b.kind==="section"&&!columnsFit(effective,b.columns))))fail("A section has columns too narrow for this paper. Change the section or page layout.");
  const body=lessonPlan?lessonPlanPlainText(lessonPlan):questionSet?questionSetPlainText(questionSet):richContent?richPlainText(richContent):v.body;
- const fields:DocumentFields={title,academicPeriodId:v.academicPeriodId,category,body,url,archived:v.archived,...(richContent?{richContent}:{}),...(questionSet?{questionSet}:{}),...(lessonPlan?{lessonPlan}:{}),...(materialInfo?{materialInfo}:{})};
+ const fields:DocumentFields={title,academicPeriodId:v.academicPeriodId,category,body,url,archived:v.archived,...(richContent?{richContent}:{}),...(questionSet?{questionSet}:{}),...(lessonPlan?{lessonPlan}:{}),...(materialInfo?{materialInfo}:{}),...(pageLayout?{pageLayout}:{})};
  if((richContent||questionSet||lessonPlan)&&new TextEncoder().encode(JSON.stringify(fields)).length>90000)fail("Document is too large. Split it or use smaller images.");
  return fields;
 }
@@ -90,13 +95,14 @@ export function parseCommand(raw:unknown):DocumentCommand {
  const c=raw as Partial<DocumentCommand>|null;
  if(!c||!uuid(c.id)||!uuid(c.mutationId)||!Number.isSafeInteger(c.expectedVersion)||Number(c.expectedVersion)<0||Number(c.expectedVersion)>2147483645||!["save","delete"].includes(String(c.operation)))fail("Invalid document action.");
  const group=parseGroup(c.group);
- return {id:c.id,mutationId:c.mutationId,expectedVersion:Number(c.expectedVersion),group,operation:c.operation as DocumentCommand["operation"],fields:fieldsFor(group.kind,c.fields)};
+ if(c.richFormatVersion!==undefined&&c.richFormatVersion!==2&&c.richFormatVersion!==3&&c.richFormatVersion!==4&&c.richFormatVersion!==RICH_FORMAT_VERSION)fail("Update the app before editing this formatted document.");
+ return {id:c.id,mutationId:c.mutationId,expectedVersion:Number(c.expectedVersion),group,operation:c.operation as DocumentCommand["operation"],fields:fieldsFor(group.kind,c.fields),...((c.richFormatVersion===2||c.richFormatVersion===3||c.richFormatVersion===4||c.richFormatVersion===RICH_FORMAT_VERSION)?{richFormatVersion:c.richFormatVersion}:{})};
 }
 export function emptyFields(kind:DocumentKind,academicPeriodId=""):DocumentFields{
  return {title:"",academicPeriodId,category:kind==="test"?TEST_TYPES[0]:"",body:"",url:"",archived:false};
 }
 export function documentFields(record:DocumentFields):DocumentFields {
- return {title:record.title,academicPeriodId:record.academicPeriodId,category:record.category,body:record.body,url:record.url,archived:record.archived,...(record.richContent?{richContent:record.richContent}:{}),...(record.questionSet?{questionSet:record.questionSet}:{}),...(record.lessonPlan?{lessonPlan:record.lessonPlan}:{}),...(record.materialInfo?{materialInfo:record.materialInfo}:{})};
+ return {title:record.title,academicPeriodId:record.academicPeriodId,category:record.category,body:record.body,url:record.url,archived:record.archived,...(record.richContent?{richContent:record.richContent}:{}),...(record.questionSet?{questionSet:record.questionSet}:{}),...(record.lessonPlan?{lessonPlan:record.lessonPlan}:{}),...(record.materialInfo?{materialInfo:record.materialInfo}:{}),...(record.pageLayout?{pageLayout:record.pageLayout}:{})};
 }
 export type Relation = Record<string,unknown>;
 export const live=(row:Relation)=>row.isDeleted!==true&&row.active!==false&&!["inactive","deleted","archived","suspended","revoked","ended"].includes(str(row.status).toLowerCase());
@@ -129,11 +135,17 @@ export function validPeriod(scope:DocumentScope,id:string,relations:Relations):b
  if(!id)return true;
  return relations.academicPeriods.filter(r=>sameTenant(r,scope)&&r.isDeleted!==true&&r.id===id).length===1;
 }
+export function highestRichVersion(fields:DocumentFields|undefined):number{
+ if(!fields)return 1;
+ return Math.max(fields.pageLayout?5:1,fields.richContent?.version??1,...(fields.questionSet?.sections.flatMap(s=>s.questions.map(q=>q.prompt.version))??[]),...(fields.lessonPlan?.sections.map(s=>s.content.version)??[]));
+}
+export function usesRichV2(fields:DocumentFields|undefined):boolean{return highestRichVersion(fields)>=2;}
 export function prepareDocument(scope:DocumentScope,actorId:string,command:DocumentCommand,previous:SchoolDocument|undefined,now:number,actorName=""):SchoolDocument {
  if(!actorId||!Number.isFinite(now))fail("Document session unavailable.");
  if(previous&&(!sameTenant(previous,scope)||!sameGroup(previous,command.group)||previous.id!==command.id))fail("Document is outside this workspace.");
  if(previous?.isDeleted||command.expectedVersion!==(previous?.version??0))fail("This document changed elsewhere.");
  if(!previous&&command.operation==="delete")fail("Document no longer exists.");
+ if(command.operation==="save"&&Math.max(highestRichVersion(previous),highestRichVersion(command.fields))>(command.richFormatVersion??1))fail("Update the app before editing this formatted document.");
  if(previous?.materialInfo&&command.operation==="save"&&!command.fields.materialInfo)fail("Update the app before editing this resource.");
  if(previous?.lessonPlan&&command.operation==="save"&&!command.fields.lessonPlan)fail("Update the app before editing this structured lesson.");
  if(usesExamFormat(previous?.questionSet)&&command.operation==="save"&&!usesExamFormat(command.fields.questionSet))fail("Update the app before editing this formatted examination.");

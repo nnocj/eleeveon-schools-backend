@@ -1,4 +1,4 @@
-import {richFromPlain,richPlainText,richRunText,validateRichDocument,MAX_RICH_IMAGES,type RichDocument} from "./rich-document";
+import { mathIsComplete, richImageCount,richFromPlain,richPlainText,richRunText,validateRichDocument,MAX_RICH_IMAGES,type RichDocument} from "./rich-document";
 
 /** Shared, optional, versioned lesson payload. Academic year/term, class and
  * subject remain the existing document group and academic-period relation. */
@@ -47,7 +47,7 @@ export function emptyLessonPlan(id:()=>string):LessonPlan{
  return {version:LESSON_FORMAT_VERSION,week:null,date:"",durationMinutes:null,sections:DEFAULT_SECTIONS.map(i=>emptyLessonSection(id(),LESSON_SECTION_PRESETS[i][0]))};
 }
 export function lessonSectionHasContent(s:LessonSection):boolean{
- return s.content.blocks.some(b=>b.type==="text"?!!richRunText(b.runs).trim():b.type==="image"?true:b.type==="table"?b.rows.some(r=>r.some(c=>c.trim())):b.mode==="fraction"?!!(b.numerator.trim()||b.denominator.trim()):!!b.expression.trim());
+ return s.content.blocks.some(b=>b.type==="text"?!!richRunText(b.runs).trim():b.type==="image"?true:b.type==="drawing"?!!b.objects.length:b.type==="math"?mathIsComplete(b.formula):b.type==="table"?b.rows.some(r=>r.some(c=>c.trim())):b.type==="layout_break"?false:b.mode==="fraction"?!!(b.numerator.trim()||b.denominator.trim()):!!b.expression.trim());
 }
 export function lessonHasWork(plan:LessonPlan):boolean{
  return plan.week!==null||!!plan.date||plan.durationMinutes!==null||plan.sections.some(s=>s.minutes!==null||lessonSectionHasContent(s));
@@ -89,7 +89,7 @@ export function validateLessonPlan(raw:unknown):LessonPlan{
   ids.add(s.id);
   if(typeof s.title!=="string"||s.title.length>160)throw Error("Use a section title of up to 160 characters.");
   const content=validateRichDocument(s.content);
-  images+=content.blocks.filter(b=>b.type==="image").length;
+  images+=richImageCount(content);
   if(images>MAX_RICH_IMAGES)throw Error("Use up to three small illustrations across the lesson plan.");
   return {id:s.id,title:s.title,minutes:optionalInt(s.minutes,0,1440,"Set section time from 0 to 1440 minutes."),content};
  });

@@ -1,5 +1,5 @@
 import {DEFAULT_EXAM_LAYOUT,validateExamLayout,validateMarkingCriteria,criterionTotal,type ExamLayout,type MarkingCriterion} from "./exam-layout";
-import {richFromPlain,richPlainText,richRunText,validateRichDocument,type RichDocument,type RichMark,type TextStyle} from "./rich-document";
+import { mathIsComplete, richImageCount,richFromPlain,richPlainText,richRunText,validateRichDocument,type RichDocument,type RichMark,type TextStyle} from "./rich-document";
 
 /** School-owned structured papers and reusable collections. Versioned and
  * deliberately bounded for the current offline JSON sync transport. */
@@ -87,7 +87,7 @@ export function validateQuestionSet(raw:unknown):QuestionSet{
    if(!QUESTION_TYPES.includes(type))throw Error("Choose a question type.");
    const marks=q.marks;if(typeof marks!=="number"||!Number.isFinite(marks)||marks<0||marks>1000||!Number.isInteger(marks*4))throw Error("Use marks from 0 to 1000, in quarter-mark increments.");
    const prompt=validateRichDocument(q.prompt);
-   images+=prompt.blocks.filter(b=>b.type==="image").length;
+   images+=richImageCount(prompt);
    if(images>3)throw Error("Use up to three small illustrations in a test or question collection.");
    if(!Array.isArray(q.options))throw Error("Invalid answer options.");
    let options:string[]=[];
@@ -112,7 +112,8 @@ export function validateQuestionSet(raw:unknown):QuestionSet{
  return set;
 }
 export function questionReadiness(q:Question):string|null{
- if(!q.prompt.blocks.some(b=>b.type==="image"||b.type==="text"&&!!richRunText(b.runs).trim()||b.type==="table"&&b.rows.some(r=>r.some(v=>v.trim()))||b.type==="equation"&&(b.mode==="linear"?!!b.expression.trim():!!b.numerator.trim()&&!!b.denominator.trim())))return "Enter the question.";
+ if(q.prompt.blocks.some(b=>b.type==="math"&&!mathIsComplete(b.formula)))return "Complete every equation part.";
+ if(!q.prompt.blocks.some(b=>b.type==="image"||b.type==="drawing"&&b.objects.length>0||b.type==="text"&&!!richRunText(b.runs).trim()||b.type==="table"&&b.rows.some(r=>r.some(v=>v.trim()))||b.type==="math"&&mathIsComplete(b.formula)||b.type==="equation"&&(b.mode==="linear"?!!b.expression.trim():!!b.numerator.trim()&&!!b.denominator.trim())))return "Enter the question.";
  if(q.type==="multiple_choice"){
   const values=q.options.map(v=>v.trim());
   if(values.some(v=>!v))return "Complete every answer option.";
