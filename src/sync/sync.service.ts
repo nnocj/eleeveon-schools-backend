@@ -725,11 +725,9 @@ export class SyncService {
    * Legacy clients that omit membershipId work ONLY if exactly one active
    * membership exists. Multi-role clients must send membershipId explicitly.
    *
-   * Since a number of relations (parent/child, teacher/media ownership) are
-   * stored in SyncRecord JSON, scoped pulls currently materialize the role's
-   * candidate dataset before filtering and paging. This is network-paginated,
-   * not database-streamed; indexed relationship tables will be needed to
-   * improve performance at large scale.
+   * Probe only for changes after the device checkpoint. A negative probe
+   * avoids downloading a candidate set into the API. A positive probe still
+   * requires the existing relationship, membership and row checks.
    */
   async pull(actor: AuthUser, dto: PullSyncDto) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
@@ -835,8 +833,6 @@ export class SyncService {
     const tables = requestedTables.length
       ? [...new Set(requestedTables as string[])].sort()
       : roleTables;
-    const selectedTables = new Set(tables);
-
     const pageLimit = Number(dto.limit ?? DEFAULT_SYNC_PULL_LIMIT);
     if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > MAX_SYNC_PULL_LIMIT) {
       throw new BadRequestException(
@@ -886,32 +882,27 @@ export class SyncService {
       hasMore = fetched.length > pageLimit;
       page = fetched.slice(0, pageLimit);
     } else {
-      // Relationship-derived role filters require parent/student and media
-      // owner records even when they are outside the requested table subset.
-      const candidates = await this.prisma.syncRecord.findMany({
+      // The indexed probe checks ONLY whether a requested row could qualify.
+      // It never returns data to a client and never advances a checkpoint.
+      // Keep deleted rows and the ID tie-breaker for same-millisecond writes.
+      const changed = await this.prisma.syncRecord.findFirst({
         where: {
           accountId,
-          tableName: { in: roleTables },
+          tableName: { in: tables },
+          ...(cursor ? { OR: [
+            { updatedAt: { gt: BigInt(cursor.updatedAt) } },
+            { updatedAt: BigInt(cursor.updatedAt), id: { gt: cursor.id } },
+          ] } : { updatedAt: { gt: BigInt(since) } }),
         },
-        orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+        select: { id: true },
       });
-
-      const scope: WorkspaceReadScope = {
-        role, schoolId, branchId, teacherId, studentId, parentId,
-      };
-      const scoped = this.filterWorkspaceBootstrapRecords(candidates, scope);
-      const afterCursor = (record: any) => {
-        if (!cursor) return BigInt(record.updatedAt) > BigInt(since);
-        const updatedAt = BigInt(record.updatedAt);
-        const pivot = BigInt(cursor.updatedAt);
-        return updatedAt > pivot ||
-          (updatedAt === pivot && String(record.id) > cursor.id);
-      };
-
-      // These cursors and page counts consider ONLY authorized records.
-      const eligible = scoped.filter((record) =>
-        selectedTables.has(record.tableName) && afterCursor(record),
-      );
+      // A changed row in another class or branch can keep the probe positive.
+      // Filter bounded batches and load only the dependencies of that scope.
+      // Keep the private scan position separate from the client checkpoint.
+      const eligible = changed ? await this.prisma.$transaction(
+        (tx) => this.scopedPullPage(tx, accountId, roleTables, tables, readScope, cursor, since, pageLimit),
+        { isolationLevel: "RepeatableRead", timeout: 15000 },
+      ) : [];
       hasMore = eligible.length > pageLimit;
       page = eligible.slice(0, pageLimit);
     }
@@ -1283,87 +1274,139 @@ export class SyncService {
     // School identity tables are tenant-scoped shared definitions for every
     // role that is authorized to request them. They do not depend on class,
     // student, parent, report or media relationships. Avoid scanning the
-    // entire school on the critical first-entry path. All other requests
-    // retain the full relationship-resolution candidate set.
+    // entire school on the critical first-entry path. Narrower requests
+    // retain the relationships needed by the role and workspace summary.
     const identityOnly = tables.every(table =>
       ["schools", "branches", "schoolBranchSettings"].includes(table),
     );
-    const candidates = await this.prisma.syncRecord.findMany({
-      where: { accountId, tableName: { in: identityOnly
-        ? roleTables.filter(table => ["schools", "branches", "schoolBranchSettings", "academicPeriods"].includes(table))
-        : roleTables } },
-      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-    });
-
+    const candidateTables = identityOnly
+      ? roleTables.filter(table => ["schools", "branches", "schoolBranchSettings", "academicPeriods"].includes(table))
+      : this.scopedCandidateTables(role, roleTables, tables, true);
     const scope: WorkspaceReadScope = {
       role, schoolId, branchId, teacherId, studentId, parentId,
     };
-    const roleScoped = this.filterWorkspaceBootstrapRecords(candidates, scope);
-    const eligible = roleScoped.filter((record) => selected.has(record.tableName));
+    // Only tenant-scoped administrative roles use this projection. Relationship-
+    // scoped profiles continue to supply their complete authorization payloads.
+    const compact = !identityOnly && ["branch_admin", "school_admin", "accountant", "admin",
+      "super_admin", "platform_team", "developer"].includes(role);
+    const readPage = async (tx: Prisma.TransactionClient) => {
+      const candidates = compact
+        ? await tx.$queryRaw<Array<{
+            id: string; localId: string | null; tableName: string; version: number;
+            updatedAt: bigint; isDeleted: boolean; payload: Record<string, unknown>;
+          }>>`
+          SELECT "id", "localId", "tableName", "version", "updatedAt", "isDeleted",
+            CASE WHEN "tableName" IN ('schools','branches','schoolBranchSettings','academicPeriods')
+                 THEN "payload"
+                 ELSE jsonb_strip_nulls(jsonb_build_object(
+                   'id', "payload"->'id', 'schoolId', "payload"->'schoolId',
+                   'branchId', "payload"->'branchId', 'ownerTable', "payload"->'ownerTable',
+                   'ownerId', "payload"->'ownerId'
+                 )) END AS "payload"
+          FROM public."SyncRecord"
+          WHERE "accountId" = ${accountId}
+            AND "tableName" IN (SELECT jsonb_array_elements_text(${JSON.stringify(candidateTables)}::jsonb))
+          ORDER BY "updatedAt" ASC, "id" ASC`
+        : await tx.syncRecord.findMany({
+            where: { accountId, tableName: { in: candidateTables } },
+            orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+          });
+      const roleScoped = this.filterWorkspaceBootstrapRecords(candidates, scope);
+      const eligible = roleScoped.filter((record) => selected.has(record.tableName));
 
-    // The role/table authorization and this ordered record-set digest bind
-    // every page. Invalidated snapshots restart rather than skip records.
-    const scopeKey = [
-      accountId, membership.id, role, schoolId || "", branchId || "",
-      teacherId || "", studentId || "", parentId || "", tables.join(","),
-    ].join("|");
-    const revision = createHash("sha256")
-      .update(scopeKey)
-      .update(JSON.stringify(eligible.map((record) => [
-        record.id,
-        record.tableName,
-        String(record.updatedAt),
-        record.version,
-        Boolean(record.isDeleted),
-      ])))
-      .digest("hex");
+      // The role/table authorization and this ordered record-set digest bind
+      // every page. Invalidated snapshots restart rather than skip records.
+      const scopeKey = [
+        accountId, membership.id, role, schoolId || "", branchId || "",
+        teacherId || "", studentId || "", parentId || "", tables.join(","),
+      ].join("|");
+      const revision = createHash("sha256")
+        .update(scopeKey)
+        .update(JSON.stringify(eligible.map((record) => [
+          record.id,
+          record.tableName,
+          String(record.updatedAt),
+          record.version,
+          Boolean(record.isDeleted),
+        ])))
+        .digest("hex");
 
-    let offset = 0;
-    if (dto.cursor) {
-      if (dto.cursor.length > 4096) {
-        throw new BadRequestException("Invalid workspace page cursor.");
+      // Large role table lists can exceed our own 4096-character token
+      // limit on page two. Use a compact binding for those scopes, preserving
+      // old v1 cursors and the full scope and eligible set in the revision.
+      const cursorScopeKey = Buffer.byteLength(scopeKey, "utf8") > 2600
+        ? "scope-" + createHash("sha256").update(scopeKey).digest("hex")
+        : scopeKey;
+      let offset = 0;
+      if (dto.cursor) {
+        if (dto.cursor.length > 4096) {
+          throw new BadRequestException("Invalid workspace page cursor.");
+        }
+        let decoded: {
+          v?: number;
+          scopeKey?: string;
+          revision?: string;
+          offset?: number;
+          pageSize?: number;
+        };
+        try {
+          decoded = JSON.parse(
+            Buffer.from(dto.cursor, "base64url").toString("utf8"),
+          );
+        } catch {
+          throw new BadRequestException("Invalid workspace cursor encoding.");
+        }
+        if (
+          decoded?.v !== 1 ||
+          (decoded.scopeKey !== scopeKey && decoded.scopeKey !== cursorScopeKey) ||
+          decoded.pageSize !== pageSize ||
+          !Number.isSafeInteger(decoded.offset) ||
+          (decoded.offset ?? -1) < 0 ||
+          (decoded.offset ?? 0) >= eligible.length
+        ) {
+          throw new BadRequestException(
+            "Workspace cursor does not match the requested membership, tables or page size.",
+          );
+        }
+        if (decoded.revision !== revision) {
+          throw new BadRequestException(
+            "WORKSPACE_SNAPSHOT_CHANGED: Restart workspace download from page one.",
+          );
+        }
+        offset = decoded.offset!;
       }
-      let decoded: {
-        v?: number;
-        scopeKey?: string;
-        revision?: string;
-        offset?: number;
-        pageSize?: number;
-      };
-      try {
-        decoded = JSON.parse(
-          Buffer.from(dto.cursor, "base64url").toString("utf8"),
-        );
-      } catch {
-        throw new BadRequestException("Invalid workspace cursor encoding.");
-      }
-      if (
-        decoded?.v !== 1 ||
-        decoded.scopeKey !== scopeKey ||
-        decoded.pageSize !== pageSize ||
-        !Number.isSafeInteger(decoded.offset) ||
-        (decoded.offset ?? -1) < 0 ||
-        (decoded.offset ?? 0) >= eligible.length
-      ) {
-        throw new BadRequestException(
-          "Workspace cursor does not match the requested membership, tables or page size.",
-        );
-      }
-      if (decoded.revision !== revision) {
-        throw new BadRequestException(
-          "WORKSPACE_SNAPSHOT_CHANGED: Restart workspace download from page one.",
-        );
-      }
-      offset = decoded.offset!;
-    }
 
-    const page = eligible.slice(offset, offset + pageSize);
-    const hasMore = offset + page.length < eligible.length;
-    const nextCursor = hasMore
-      ? Buffer.from(JSON.stringify({
-          v: 1, scopeKey, revision, offset: offset + page.length, pageSize,
-        })).toString("base64url")
-      : null;
+      const selectedPage = eligible.slice(offset, offset + pageSize);
+      let page = selectedPage;
+      if (compact && selectedPage.length) {
+        // Read the full page under the same repeatable-read snapshot. Preserve
+        // the exact order used by the revision and opaque page token.
+        const full = await tx.syncRecord.findMany({
+          where: { accountId, tableName: { in: tables }, id: { in: selectedPage.map(row => row.id) } },
+        });
+        const byId = new Map(full.map(row => [row.id, row]));
+        page = selectedPage.map(meta => {
+          const record = byId.get(meta.id);
+          if (!record || record.tableName !== meta.tableName || record.version !== meta.version ||
+              record.updatedAt !== meta.updatedAt || record.isDeleted !== meta.isDeleted ||
+              !this.recordMatchesWorkspaceTenant(record, scope.schoolId, scope.branchId)) {
+            throw new BadRequestException("WORKSPACE_SNAPSHOT_CHANGED: Restart workspace download from page one.");
+          }
+          return record;
+        });
+      }
+      const hasMore = offset + page.length < eligible.length;
+      const nextCursor = hasMore
+        ? Buffer.from(JSON.stringify({
+            v: 1, scopeKey: cursorScopeKey, revision, offset: offset + page.length, pageSize,
+          })).toString("base64url")
+        : null;
+
+      return { page, eligibleCount: eligible.length, roleScoped, offset, nextCursor, revision, hasMore };
+    };
+    const { page, eligibleCount, roleScoped, offset, nextCursor, revision, hasMore } = compact
+      ? await this.prisma.$transaction(readPage, { isolationLevel: "RepeatableRead", timeout: 15000 })
+      : await readPage(this.prisma);
 
     // Revalidate current membership before sending page data. This check is
     // necessary but cannot substitute for immediate permission revocation in
@@ -1398,7 +1441,7 @@ export class SyncService {
       }
     }
 
-    // Compute presentation data from the FULL scoped set. Its school/branch
+    // Compute presentation data before pagination. The school/branch
     // metadata is useful on the first page regardless of the requested table.
     const workspace = this.buildWorkspaceSummary(
       roleScoped.map((record) => ({
@@ -1464,7 +1507,7 @@ export class SyncService {
       serverTime: Date.now(),
       recordCount: records.length,
       // This is the full number of role-scoped rows BEFORE integrity rejection.
-      totalRecords: eligible.length + platformCache.records.length,
+      totalRecords: eligibleCount + platformCache.records.length,
       tableCounts,
       quarantinedCount: quarantineRecords.length,
       truncated: false,
@@ -2343,6 +2386,90 @@ export class SyncService {
     return filtered.length
       ? [...new Set(filtered)]
       : [...allowed];
+  }
+
+  // The rows and their authorization dependencies must come from one snapshot.
+  // The caller still validates membership and tenant scope before responding.
+  private async scopedPullPage(
+    tx: Prisma.TransactionClient, accountId: string, allowed: string[], tables: string[],
+    scope: WorkspaceReadScope, cursor: SyncPullCursor | null, since: number, limit: number,
+  ) {
+    const visible: any[] = [];
+    const related: any[] = [];
+    const loaded = new Set<string>();
+    const permitted = new Set(allowed);
+    const relationships = this.scopedCandidateTables(scope.role, allowed, [], false);
+    // Media access is derived from current owner records, even if they predate the checkpoint.
+    // Never accept an owner table outside the role registry or a client-provided grant.
+    const take = Math.min(1000, Math.max(64, limit + 1));
+    let stamp = BigInt(cursor?.updatedAt ?? since);
+    let tie = cursor?.id;
+    while (visible.length <= limit) {
+      const batch = await tx.syncRecord.findMany({
+        where: {
+          accountId, tableName: { in: tables },
+          ...(tie ? { OR: [
+            { updatedAt: { gt: stamp } },
+            { updatedAt: stamp, id: { gt: tie } },
+          ] } : { updatedAt: { gt: stamp } }),
+        },
+        orderBy: [{ updatedAt: "asc" }, { id: "asc" }], take,
+      });
+      if (!batch.length) break;
+      const needed = new Set(relationships);
+      for (const row of batch) {
+        if (row.tableName !== MEDIA_ASSETS_TABLE) continue;
+        const media = row.payload as Record<string, any> | null;
+        const owner = this.cleanString(media?.ownerTable);
+        if (owner && owner !== MEDIA_ASSETS_TABLE && permitted.has(owner) && this.cleanId(media?.ownerId)) {
+          needed.add(owner);
+        }
+      }
+      const missing = [...needed].filter(table => !loaded.has(table));
+      if (missing.length) {
+        const dependencies = await tx.syncRecord.findMany({
+          where: { accountId, tableName: { in: missing } },
+        });
+        for (const row of dependencies) related.push(row);
+        for (const table of missing) loaded.add(table);
+      }
+
+      // The permission filter preserves object identity. Only selected batch
+      // records can advance the returned page or be sent to the device.
+      const allowedRows = new Set(this.filterWorkspaceBootstrapRecords(
+        related.length ? related.concat(batch) : batch, scope,
+      ));
+      for (const row of batch) {
+        if (allowedRows.has(row)) visible.push(row);
+        if (visible.length > limit) break;
+      }
+      if (batch.length < take || visible.length > limit) break;
+      const tail = batch[batch.length - 1];
+      if (tail.id === tie && tail.updatedAt === stamp) {
+        throw new ConflictException("Workspace scan did not advance. Retry synchronization.");
+      }
+      stamp = tail.updatedAt;
+      tie = tail.id;
+    }
+    return visible;
+  }
+
+  // Keep all data needed to reconstruct class, parent and media permissions.
+  // A media owner may be any allowed table. Full and media requests therefore
+  // retain the original candidate set; narrow non-media reads can omit the rest.
+  private scopedCandidateTables(
+    role: WorkspaceBootstrapRole, allowed: string[], selected: string[], summary: boolean,
+  ): string[] {
+    if (selected.includes("mediaAssets") || selected.length === allowed.length) return allowed;
+    const needed = new Set(selected);
+    if (summary) {
+      for (const table of ["schools","branches","schoolBranchSettings","academicPeriods"]) needed.add(table);
+    }
+    if (role === "teacher") {
+      for (const table of ["classTeachers","classSubjects","studentEnrollments","reportCards"]) needed.add(table);
+    }
+    if (role === "parent") needed.add("studentParents");
+    return allowed.filter(table => needed.has(table));
   }
 
   private filterWorkspaceBootstrapRecords(
@@ -3455,7 +3582,8 @@ export class SyncService {
       localId,
       record.tableName,
     );
-    const cloudId = this.cleanString(record.cloudId);
+    const profilePhoto = record.tableName === MEDIA_ASSETS_TABLE && this.isProfilePhotoPayload(record.payload);
+    const cloudId = profilePhoto ? undefined : this.cleanString(record.cloudId);
     const preference = record.tableName === "reportCardTemplateSettings" && isAssessmentDocumentPreference(record.payload);
     // Stable cross-device identity; a unique device key also prevents concurrent duplicate creation.
     const deviceId = preference ? "assessment-document-preferences" : this.cleanString(record.deviceId);
@@ -3465,7 +3593,7 @@ export class SyncService {
     const basePayload = {
       ...(record.payload || {}),
       accountId,
-      cloudId: cloudId || record.payload?.cloudId,
+      cloudId: profilePhoto ? undefined : cloudId || record.payload?.cloudId,
     };
 
     const payload =
@@ -3485,11 +3613,30 @@ export class SyncService {
       localId,
       deviceId,
       payload,
+      deleting: Boolean(record.isDeleted),
     });
 
     if (existing) {
       if (existing.accountId !== accountId) {
         throw new Error("This synced record belongs to another account. Please clear local app data and sign in again.");
+      }
+
+      if (profilePhoto) {
+        const prior = (existing.payload || {}) as Record<string, any>;
+        const media = payload as Record<string, any>;
+        if (!this.isProfilePhotoPayload(prior) || prior.ownerTable !== media.ownerTable ||
+            (prior.ownerId && prior.ownerId !== media.ownerId)) {
+          throw new ConflictException("This photo ID is already attached to another owner.");
+        }
+        // A delayed metadata-only edit must not erase a completed upload.
+        if (!record.isDeleted && !existing.isDeleted && (prior.publicUrl || prior.remoteUrl) &&
+            !media.publicUrl && !media.remoteUrl) {
+          media.publicUrl = prior.publicUrl || prior.remoteUrl;
+          media.remoteUrl = prior.remoteUrl || prior.publicUrl;
+          media.uploadStatus = "uploaded";
+          if (prior.uploadedAt) media.uploadedAt = prior.uploadedAt;
+          delete media.uploadError;
+        }
       }
 
       const storedPreference = existing.tableName === "reportCardTemplateSettings" &&
@@ -3558,7 +3705,19 @@ export class SyncService {
     localId?: string;
     deviceId?: string;
     payload: Record<string, any>;
+    deleting?: boolean;
   }) {
+    // A photo is an immutable upload. Different photo IDs can share a person
+    // and field. A deletion must only target the exact asset, even if a legacy
+    // client has reused a cloud ID for a different photo.
+    if (args.tableName === MEDIA_ASSETS_TABLE && args.localId &&
+        (this.isProfilePhotoPayload(args.payload) || args.payload?.isDeleted === true ||
+          args.payload?.active === false || args.deleting)) {
+      return this.prisma.syncRecord.findFirst({
+        where: {accountId:args.accountId, tableName:MEDIA_ASSETS_TABLE, localId:args.localId},
+        orderBy: {updatedAt:"desc"},
+      });
+    }
     if (args.cloudId) {
       const byCloudId = await this.prisma.syncRecord.findUnique({ where: { id: args.cloudId } });
       if (byCloudId) return byCloudId;
@@ -3716,6 +3875,10 @@ export class SyncService {
     return null;
   }
 
+  private isProfilePhotoPayload(p: Record<string, any>): boolean {
+    return (p?.ownerTable === "students" || p?.ownerTable === "teachers") && p?.fieldKey === "photo";
+  }
+
   private isMultiMediaField(
     fieldKey?: string | null,
   ): boolean {
@@ -3769,7 +3932,7 @@ export class SyncService {
       Number(
         originalPayload.identityVersion ||
           0,
-      ) !== 1 ||
+      ) !== normalizedPayload.identityVersion ||
       originalPayload.deviceId !==
         normalizedPayload.deviceId;
 
@@ -3882,6 +4045,11 @@ export class SyncService {
     ) {
       return;
     }
+
+    // Profile replacements already carry exact deletion records from the
+    // owner editor. A delayed upload is never authority to retire a sibling.
+    // This also avoids loading up to 500 media rows for each profile update.
+    if (this.isProfilePhotoPayload(activePayload)) return;
 
     const candidates =
       await this.prisma.syncRecord.findMany({
