@@ -102,7 +102,7 @@ export class AuthController {
     if (!secret) throw new UnauthorizedException('No refresh session');
     res.setHeader('Cache-Control', 'no-store');
     const session = await this.sessions.validate(secret);
-    const result = await this.authService.refreshForUser(session.userId);
+    const result = await this.authService.refreshForUser(session.userId, session);
     if (result.user.accountId !== session.accountId) throw new UnauthorizedException('Session account changed');
     return this.authService.bindBrowserSession(result, session);
   }

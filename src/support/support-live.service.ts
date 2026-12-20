@@ -1,3 +1,4 @@
+import { requestMemberships } from "../auth/request-authorization";
 import { BadRequestException, ForbiddenException, Injectable } from "@nestjs/common";
 import { createHmac } from "node:crypto";
 import { PrismaService } from "../prisma/prisma.service";
@@ -19,10 +20,10 @@ export class SupportLiveService {
  constructor(private readonly prisma:PrismaService,private readonly support:SupportService){}
  private async access(actor:AuthUser,id:string){
   if(!uuid.test(id))throw new BadRequestException("Invalid conversation ID.");
-  await this.support.assertConversationAccess(actor,id);
+  const recipient=await this.support.assertConversationAccess(actor,id);
   const userId=str(actor.id,120),accountId=str(actor.accountId,120);
   if(!userId||!accountId)throw new ForbiddenException("Sign in again.");
-  return {userId,accountId};
+  return {userId,accountId,recipient};
  }
  async heartbeat(actor:AuthUser,id:string,activity:string,includePresence=false){
   this.prune();
@@ -52,6 +53,7 @@ export class SupportLiveService {
   const recent=await this.prisma.eleeveonSupportSignal.count({where:{feedbackId:id,fromUserId:a.userId,createdAt:{gt:new Date(Date.now()-60000)}}});
   if(recent>160)throw new BadRequestException("Call signalling rate limit exceeded.");
   const created=await this.prisma.eleeveonSupportSignal.create({data:{feedbackId:id,fromUserId:a.userId,sessionId,kind,payload:payload as any,expiresAt:new Date(Date.now()+3600000)}});
+  if(kind==="offer")this.support.notifyCall(a.recipient);
   return {signal:{id:created.id,createdAt:created.createdAt}};
  }
  async signals(actor:AuthUser,id:string,since?:string){
@@ -64,7 +66,7 @@ export class SupportLiveService {
  }
  async iceConfig(actor:AuthUser){
   const accountId=str(actor.accountId,120),userId=str(actor.id,120);
-  const active=await this.prisma.userMembership.findFirst({where:{accountId,userId,active:true,status:"active"},select:{id:true}});
+  const active=requestMemberships(actor,accountId,userId)?.length ?? await this.prisma.userMembership.findFirst({where:{accountId,userId,active:true,status:"active"},select:{id:true}});
   if(!active)throw new ForbiddenException("Sign in to start a call.");
   const servers:Record<string,unknown>[]=[];
   const stun=str(process.env.SUPPORT_STUN_URL,500);

@@ -1,3 +1,4 @@
+import { requestMemberships } from "../auth/request-authorization";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import type { AuthUser } from "../common/auth-user";
@@ -15,7 +16,7 @@ export class SupportSurveysService {
   private async auth(actor: AuthUser) {
     const accountId = str(actor.accountId, 100), userId = str(actor.id, 100);
     if (!accountId || !userId) throw new ForbiddenException("Sign in to use Surveys.");
-    const memberships = await this.prisma.userMembership.findMany({where:{accountId,userId,active:true,status:"active"},select:{role:true,schoolId:true,branchId:true}});
+    const memberships = requestMemberships(actor,accountId,userId) ?? await this.prisma.userMembership.findMany({where:{accountId,userId,active:true,status:"active"},select:{role:true,schoolId:true,branchId:true}});
     if (!memberships.length) throw new ForbiddenException("An active membership is required.");
     const platformId = process.env.ELEEVEON_PLATFORM_ACCOUNT_ID || "";
     const platform = accountId === platformId && memberships.some(m=>["developer","platform_team"].includes(m.role));

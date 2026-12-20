@@ -36,7 +36,9 @@ import type {
   LightweightMembership,
 } from "../auth.service";
 
-import { SESSION_USER_SELECT, SESSION_MEMBERSHIP_SELECT, loadPermissionRevision, markVerifiedActor } from "../authorization-revision";
+import { markVerifiedActor } from "../authorization-revision";
+
+import { bindRequestMemberships, readRequestAuthorization } from "../request-authorization";
 
 export type JwtPayload = {
   sub?: string;
@@ -131,34 +133,11 @@ export class JwtStrategy
     if (payload.sid && (!Number.isFinite(payload.browserSessionExpiresAt) || payload.browserSessionExpiresAt! <= Date.now())) {
       throw new UnauthorizedException('Browser session expired');
     }
-    const [user, permissionsRevision, browserSession] = await Promise.all([
-      this.prisma.appUser.findFirst({
-        where: { id: userId, accountId: tokenAccountId, active: true },
-        select: {
-          ...SESSION_USER_SELECT,
-          memberships: {
-            where: { accountId: tokenAccountId, active: true,
-              status: { notIn: ["suspended", "revoked", "expired"] } },
-            orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
-            select: SESSION_MEMBERSHIP_SELECT,
-          },
-        },
-      }),
-      loadPermissionRevision(this.prisma, tokenAccountId),
-      payload.sid ? this.prisma.userSession.findFirst({ where: { id: payload.sid, userId, accountId: tokenAccountId, revokedAt: null, expiresAt: { gt: new Date() } }, select: { id: true } }) : Promise.resolve(null),
-    ]);
-    if (payload.sid && !browserSession) throw new UnauthorizedException('Browser session revoked or expired');
-
-    if (
-      !user ||
-      !user.account ||
-      user.account.status !==
-        "active"
-    ) {
-      throw new UnauthorizedException(
-        "This session is no longer active.",
-      );
-    }
+    const { user, permissionsRevision } = await readRequestAuthorization(
+      this.prisma, userId, tokenAccountId, payload.sid,
+    );
+    if (payload.browserSessionExpiresAt !== undefined && payload.browserSessionExpiresAt <= Date.now())
+      throw new UnauthorizedException("Browser session expired");
 
     const memberships:
       LightweightMembership[] =
@@ -335,7 +314,7 @@ export class JwtStrategy
         permissionsRevision,
       });
 
-    return markVerifiedActor({
+    return bindRequestMemberships(markVerifiedActor({
       id:
         user.id,
       accountId:
@@ -396,7 +375,7 @@ export class JwtStrategy
       permissionsRevision,
       sessionRevision,
       browserSessionExpiresAt: payload.browserSessionExpiresAt,
-    }, tokenAccountId);
+    }, tokenAccountId), user);
   }
 
   private requireRole(

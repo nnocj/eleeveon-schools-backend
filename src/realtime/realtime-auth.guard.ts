@@ -1,3 +1,4 @@
+import { readRequestAuthorization } from "../auth/request-authorization";
 import { Injectable, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import type { Socket } from "socket.io";
@@ -43,10 +44,10 @@ export class RealtimeAuthGuard {
       throw new UnauthorizedException("Realtime token has no account scope.");
     }
 
-    if (payload.sid) {
-      const session = await this.prisma.userSession.findFirst({ where: { id: payload.sid, accountId, userId: id, revokedAt: null, expiresAt: { gt: new Date() } }, select: { id: true } });
-      if (!session || !Number.isFinite(payload.browserSessionExpiresAt) || payload.browserSessionExpiresAt <= Date.now()) throw new UnauthorizedException("Realtime session revoked or expired.");
+    if (payload.sid && (!Number.isFinite(payload.browserSessionExpiresAt) || payload.browserSessionExpiresAt <= Date.now())) {
+      throw new UnauthorizedException("Realtime session expired.");
     }
+    await readRequestAuthorization(this.prisma, id, accountId, payload.sid);
     return {
       browserSessionExpiresAt: payload.browserSessionExpiresAt,
       id,

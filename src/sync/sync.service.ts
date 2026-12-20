@@ -1,3 +1,4 @@
+import { requestMemberships } from "../auth/request-authorization";
 import { MATERIAL_FORMAT_VERSION, sameMaterialFile, type MaterialAttachment } from "./documents/material-model";
 import { uploadMaterialBytes, materialDownloadUrl, removeMaterialBytes, type MaterialUploadFile } from "./documents/material-storage";
 import { LESSON_FORMAT_VERSION } from "./documents/lesson-plan";
@@ -612,19 +613,19 @@ export class SyncService {
 
     await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanPush(actor, accountId);
-    await this.touchDevice({
-      accountId,
-      deviceId: dto.deviceId,
-      lastPushAt: new Date(),
-    });
-
     const enforceFeatureWrites = featureWriteEnforced();
     // Only load a feature snapshot when a mapped write is encountered. Share
     // the lookup within this request, never across accounts or requests.
     let featureSnapshot: Promise<{accountId:string;status:unknown;validUntil?:Date|null;graceEndsAt?:Date|null;featureFlags:unknown} | null> | undefined;
+    const started = Date.now();
+    let initial = true;
     const readScope = process.env.SYNC_BATCH_SCOPE_REUSE === "off"
       ? () => this.actorTenantScope(actor)
-      : createBatchScopeReader(() => this.actorTenantScope(actor));
+      : createBatchScopeReader(() => {
+          const reuse = initial && Date.now() - started < 1000;
+          initial = false;
+          return this.actorTenantScope(actor, reuse);
+        });
     for (const record of dto.records || []) {
       try {
         const tableName = this.cleanTableName(record.tableName);
@@ -673,6 +674,14 @@ export class SyncService {
           }
         }
         const saved = await this.upsertRecord(normalizedRecord);
+        // The stale-write branch returns the EXISTING server row, even when
+        // recording the conflict fails. Never acknowledge this as a write.
+        if ("conflictId" in saved) {
+          results.push({ ok: false, tableName, localId: normalizedRecord.localId,
+            cloudId: saved.id, version: saved.version, updatedAt: Number(saved.updatedAt),
+            conflictId: saved.conflictId, error: "Newer server record. Review this sync conflict." });
+          continue;
+        }
 
         results.push({
           tableName,
@@ -701,6 +710,11 @@ export class SyncService {
     }
 
     if (changedTables.size > 0) {
+      await this.touchDevice({
+        accountId, userId: actor.id,
+        deviceId: dto.deviceId,
+        lastPushAt: new Date(),
+      });
       this.realtime.emitAccountDataChanged({
         accountId,
         changedTables: [...changedTables],
@@ -729,7 +743,7 @@ export class SyncService {
    * avoids downloading a candidate set into the API. A positive probe still
    * requires the existing relationship, membership and row checks.
    */
-  async pull(actor: AuthUser, dto: PullSyncDto) {
+  async pull(actor: AuthUser, dto: PullSyncDto, checkOnly = false) {
     const accountId = this.requireActorAccount(actor, dto.accountId);
     await this.ensureAccount(accountId, actor);
     await this.syncPolicy.assertCanPull(actor, accountId);
@@ -739,10 +753,11 @@ export class SyncService {
     }
 
     const membershipId = this.cleanId(dto.membershipId);
-    const memberships = await this.prisma.userMembership.findMany({
+    const memberships = requestMemberships(actor, accountId, actor.id)?.filter(row => !membershipId || row.id === membershipId)
+        ?? await this.prisma.userMembership.findMany({
       where: {
         accountId,
-        userId: actor.id,
+        userId: actor.id, endedAt: null, suspendedAt: null,
         active: true,
         status: "active",
         ...(membershipId ? { id: membershipId } : {}),
@@ -852,6 +867,21 @@ export class SyncService {
       role, schoolId, branchId, teacherId, studentId, parentId,
     };
 
+    // Use the identical role, table set, compound cursor and tombstones.
+    // A probe cannot return records, write device metadata or move a cursor.
+    if (accountWide && checkOnly) {
+      const candidate = await this.prisma.syncRecord.findFirst({
+        where: {
+          accountId, tableName: { in: tables },
+          ...(cursor ? { OR: [
+            { updatedAt: { gt: BigInt(cursor.updatedAt) } },
+            { updatedAt: BigInt(cursor.updatedAt), id: { gt: cursor.id } },
+          ] } : since > 0 ? { updatedAt: { gt: BigInt(since) } } : {}),
+        },
+        select: { id: true },
+      });
+      return { changed: !!candidate, membershipId: membership.id, accountId };
+    }
     if (accountWide) {
       // Owner/platform memberships do not need relationship filtering. Keep
       // their incremental pull on indexed, bounded Prisma queries instead of
@@ -906,6 +936,7 @@ export class SyncService {
       hasMore = eligible.length > pageLimit;
       page = eligible.slice(0, pageLimit);
     }
+    if (checkOnly) return { changed: page.length > 0, membershipId: membership.id, accountId };
     const lastRecord = page.length ? page[page.length - 1] : null;
     const nextCursor: SyncPullCursor | null = lastRecord
       ? { updatedAt: Number(lastRecord.updatedAt), id: lastRecord.id }
@@ -915,7 +946,7 @@ export class SyncService {
     const quarantineRecords: any[] = [];
     // Reuse the actor's tenant scope for this page, exactly as paginated
     // workspace bootstrap does. Individual record integrity checks remain.
-    const pageScope = await this.actorTenantScope(actor);
+    const pageScope = await this.actorTenantScope(actor, true);
     for (const record of page) {
       const integrity = await this.validateStoredPullRecord(
         actor, record, accountId, pageScope,
@@ -930,13 +961,6 @@ export class SyncService {
         ));
       }
     }
-
-    await this.touchDevice({
-      accountId,
-      userId: actor.id,
-      deviceId: dto.deviceId,
-      lastPullAt: new Date(),
-    });
 
     const latestScope = await this.actorTenantScope(actor);
     const sameIds = (a: Set<string>, b: Set<string>) =>
@@ -955,7 +979,7 @@ export class SyncService {
         userId: actor.id,
         active: true,
         status: "active",
-        updatedAt: membership.updatedAt,
+        updatedAt: membership.updatedAt, endedAt: null, suspendedAt: null,
       },
       select: { id: true },
     });
@@ -965,6 +989,13 @@ export class SyncService {
       );
     }
 
+
+    if (records.length) await this.touchDevice({
+      accountId,
+      userId: actor.id,
+      deviceId: dto.deviceId,
+      lastPullAt: new Date(),
+    });
 
     return {
       records,
@@ -1017,14 +1048,6 @@ export class SyncService {
       actor,
       accountId,
     );
-
-    await this.touchDevice({
-      accountId,
-      userId: actor.id,
-      deviceId: dto.deviceId,
-      lastPullAt: new Date(),
-      lastSeenAt: new Date(),
-    });
 
     const membership =
       await this.resolveWorkspaceMembership(
@@ -1107,12 +1130,14 @@ export class SyncService {
 
     const tableCounts: Record<string, number> = {};
 
+    const pageScope = await this.actorTenantScope(actor, true);
     for (const record of scoped) {
       const integrity =
         await this.validateStoredPullRecord(
           actor,
           record,
           accountId,
+          pageScope,
         );
 
       if (integrity.ok) {
@@ -1158,6 +1183,19 @@ export class SyncService {
         platformRecords:
           platformCache.records,
       });
+
+    // Recheck the selected grant at delivery even on the legacy bootstrap.
+    const finalGrant = await this.resolveWorkspaceMembership(actor, { ...dto, membershipId: membership.id });
+    if (+finalGrant.updatedAt !== +membership.updatedAt) {
+      throw new ForbiddenException("Workspace membership changed during download. Select your role again.");
+    }
+    if (records.length) await this.touchDevice({
+      accountId,
+      userId: actor.id,
+      deviceId: dto.deviceId,
+      lastPullAt: new Date(),
+      lastSeenAt: new Date(),
+    });
 
     return {
       ok: true,
@@ -1423,7 +1461,7 @@ export class SyncService {
 
     // Every record still gets the original tenant/integrity check. Read the
     // same authenticated membership scope once per page, not once per row.
-    const pageScope = await this.actorTenantScope(actor);
+    const pageScope = await this.actorTenantScope(actor, true);
     for (const record of page) {
       const integrity = await this.validateStoredPullRecord(
         actor, record, accountId, pageScope,
@@ -1456,14 +1494,6 @@ export class SyncService {
       ? await this.lightweightWorkspacePlatformCache(actor, accountId)
       : { records: [] as any[] };
 
-    await this.touchDevice({
-      accountId,
-      userId: actor.id,
-      deviceId: dto.deviceId,
-      lastPullAt: new Date(),
-      lastSeenAt: new Date(),
-    });
-
     // Do not send a page if the active role or tenant grants changed during assembly.
     await this.resolveWorkspaceMembership(actor, { ...dto, membershipId: membership.id });
     const latestScope = await this.actorTenantScope(actor);
@@ -1475,6 +1505,14 @@ export class SyncService {
         !sameIds(latestScope.branchIds, pageScope.branchIds)) {
       throw new ForbiddenException("Workspace membership changed during download. Select your role again.");
     }
+
+    if (records.length) await this.touchDevice({
+      accountId,
+      userId: actor.id,
+      deviceId: dto.deviceId,
+      lastPullAt: new Date(),
+      lastSeenAt: new Date(),
+    });
 
     return {
       ok: true,
@@ -1730,7 +1768,7 @@ export class SyncService {
       query("appPayments", "appPayment", "findMany", { where: { accountId, ...(legacySince ? { updatedAt: { gte: legacySince } } : {}) }, orderBy: { updatedAt: "desc" }, take: 100 }),
       query("billingEvents", "billingEvent", "findMany", { where: { accountId, ...(legacySince ? { createdAt: { gte: legacySince } } : {}) }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("syncDevices", "syncDevice", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
-      query("syncConflicts", "syncConflict", "findMany", { where: { accountId, status: { in: ["open", "resolved", "ignored"] } }, orderBy: { detectedAt: "desc" }, take: 100 }),
+      query("syncConflicts", "syncConflict", "findMany", { omit: { clientPayload: true, serverPayload: true, resolutionPayload: true }, where: { accountId, status: { in: ["open", "resolved", "ignored"] } }, orderBy: { detectedAt: "desc" }, take: 100 }),
       query("apiClients", "apiClient", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
       query("apiKeys", "apiKey", "findMany", { where: { accountId, active: true }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("webhooks", "webhook", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
@@ -1803,7 +1841,7 @@ export class SyncService {
     const device = await this.prisma.syncDevice.upsert({
       where: { accountId_deviceId: { accountId, deviceId } },
       update: {
-        userId: dto.userId || user.id || undefined,
+        userId: user.id || undefined,
         name: dto.name || dto.deviceName || undefined,
         platform: dto.platform || "web",
         syncPolicy: access.syncPolicy,
@@ -1812,7 +1850,7 @@ export class SyncService {
       },
       create: {
         accountId,
-        userId: dto.userId || user.id || undefined,
+        userId: user.id || undefined,
         deviceId,
         name: dto.name || dto.deviceName || undefined,
         platform: dto.platform || "web",
@@ -1915,7 +1953,7 @@ export class SyncService {
     return jwtAccountId;
   }
 
-  private async actorTenantScope(actor: AuthUser) {
+  private async actorTenantScope(actor: AuthUser, fromRequest = false) {
     const accountId = this.requireActorAccount(actor);
     const userId = this.cleanString(actor?.id);
     const role = normalizeRole(actor?.role);
@@ -1926,13 +1964,13 @@ export class SyncService {
       );
     }
 
-    const memberships =
+    const memberships = (fromRequest ? requestMemberships(actor, accountId, userId) : undefined) ??
       await this.prisma.userMembership.findMany({
         where: {
           accountId,
           userId,
           active: true,
-          status: "active",
+          status: "active", endedAt: null, suspendedAt: null,
           user: { active: true, accountId },
           account: { status: "active" },
         },
@@ -2140,7 +2178,8 @@ export class SyncService {
           accountId,
           userId: actor.id,
           active: true,
-          status: "active",
+          status: "active", endedAt: null, suspendedAt: null,
+          user: { active: true, accountId }, account: { status: "active" },
           ...(dto.membershipId
             ? {
                 id:
@@ -4203,6 +4242,8 @@ export class SyncService {
     }
   }
 
+  // Coalesce metadata only. Never skip a sync operation or an access check.
+  private readonly deviceTouches = new Map<string, number>();
   private async touchDevice(args: {
     accountId: string;
     userId?: string;
@@ -4214,8 +4255,13 @@ export class SyncService {
     const deviceId = this.cleanString(args.deviceId);
     if (!deviceId) return;
 
+    const key = JSON.stringify([args.accountId, args.userId, deviceId, args.lastPushAt ? "push" : args.lastPullAt ? "pull" : "seen"]);
+    const previous = this.deviceTouches.get(key);
+    const now = Date.now();
+    if (!args.lastPushAt && !args.lastPullAt && previous !== undefined && now >= previous && now - previous < 5 * 60_000) return;
     try {
       await this.prisma.syncDevice.upsert({
+        select: { id: true },
         where: { accountId_deviceId: { accountId: args.accountId, deviceId } },
         update: {
           userId: args.userId || undefined,
@@ -4235,6 +4281,10 @@ export class SyncService {
           active: true,
         },
       });
+      this.deviceTouches.delete(key);
+      this.deviceTouches.set(key, now);
+      const first = this.deviceTouches.keys().next().value;
+      if (this.deviceTouches.size > 2048 && first !== undefined) this.deviceTouches.delete(first);
     } catch {
       // Device tracking should never break normal sync.
     }
@@ -4390,7 +4440,8 @@ export class SyncService {
         const p = record.payload;
         // Resolve the actual branch membership from the authenticated user.
         // A multi-role token's default role may differ from the portal in use.
-        const memberships = await this.prisma.userMembership.findMany({ where: {
+        const memberships = requestMemberships(actor, accountId, actor.id)?.filter(m =>
+          m.schoolId === p.schoolId && m.branchId === p.branchId) ?? await this.prisma.userMembership.findMany({ where: {
           accountId, userId: actor.id, schoolId: p.schoolId, branchId: p.branchId,
           active: true, status: "active", endedAt: null, suspendedAt: null,
           user: { active: true, accountId }, account: { status: "active" },

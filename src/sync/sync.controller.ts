@@ -143,6 +143,11 @@ export class SyncController {
     return this.syncService.documentsFileDownload(req.user,dto);
   }
 
+  @Post("changes")
+  changes(@Req() req: AuthenticatedRequest, @Body() dto: PullSyncDto) {
+    return this.syncService.pull(req.user, { ...dto, accountId: req.user.accountId, limit: 1 }, true);
+  }
+
   @Post("pull")
   pull(
     @Req() req: AuthenticatedRequest,

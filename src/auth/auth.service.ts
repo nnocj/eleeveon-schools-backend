@@ -27,6 +27,7 @@ import {
   RegisterDto,
 } from "./dto/auth.dto";
 
+import { readRequestAuthorization } from "./request-authorization";
 import { SESSION_USER_SELECT, SESSION_MEMBERSHIP_SELECT, loadPermissionRevision } from "./authorization-revision";
 
 export type LightweightMembership = {
@@ -595,7 +596,11 @@ export class AuthService {
   }
 
   /** Reissue access only after the caller has validated its refresh session. */
-  async refreshForUser(userId: string) {
+  async refreshForUser(userId: string, session?: { accountId: string; sessionId: string }) {
+    if (session) {
+      const { user, permissionsRevision } = await readRequestAuthorization(this.prisma, userId, session.accountId, session.sessionId);
+      return this.buildSessionFromLoadedUser(user, permissionsRevision, true);
+    }
     const user = await this.prisma.appUser.findUnique({
       where: { id: userId },
       select: { ...SESSION_USER_SELECT, memberships: { where: { active: true, status: "active" }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], select: SESSION_MEMBERSHIP_SELECT } },

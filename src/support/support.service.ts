@@ -1,3 +1,5 @@
+import { RealtimeEventsService } from "../realtime/realtime-events.service";
+import { requestMemberships } from "../auth/request-authorization";
 /** Authenticated cross-account support conversations, backed by existing Prisma models. */
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
@@ -54,22 +56,30 @@ function conversationPreference(metadata: unknown, userId: string): { title?: st
 
 @Injectable()
 export class SupportService {
-  constructor(private readonly prisma: PrismaService, private readonly storage: SupportStorageService) {}
+  constructor(private readonly prisma: PrismaService, private readonly storage: SupportStorageService,
+    private readonly realtime: RealtimeEventsService) {}
+
+  // An invalidation is a hint only. Never put names, conversation IDs, counts,
+  // messages or cross-tenant identifiers into the receiving account's event.
+  private changed(accountId: string | null | undefined, personal = false, type: "SUPPORT_CHANGED" | "SUPPORT_CALL" = "SUPPORT_CHANGED") {
+    const recipients = new Set([accountId, personal ? null : process.env.ELEEVEON_PLATFORM_ACCOUNT_ID?.trim()]);
+    for (const id of recipients) {
+      if (!id) continue;
+      try { this.realtime.emit({ type, accountId: id, changedTables: ["platformFeedback"] }); }
+      catch { /* The committed operation must not be retried because a socket closed. */ }
+    }
+  }
 
   /** Derive platform privileges from an active database membership, not client flags. */
   private async authorize(actor: AuthUser): Promise<{ accountId: string; userId: string; platform: boolean }> {
     const accountId = text(actor?.accountId, 120);
     const userId = text(actor?.id, 120);
     if (!accountId || !userId) throw new ForbiddenException("An authenticated account and user are required.");
-    const membership = await this.prisma.userMembership.findFirst({
-      where: { accountId, userId, active: true, status: "active" },
-      select: { id: true },
+    const memberships = requestMemberships(actor, accountId, userId) ?? await this.prisma.userMembership.findMany({
+      where: { accountId, userId, active: true, status: "active", endedAt: null, suspendedAt: null }, select: { role: true },
     });
-    if (!membership) throw new ForbiddenException("An active membership is required to use Eleeveon Center.");
-    const platformMembership = await this.prisma.userMembership.findFirst({
-      where: { accountId, userId, active: true, status: "active", role: { in: ["developer", "platform_team"] } },
-      select: { id: true },
-    });
+    if (!memberships.length) throw new ForbiddenException("An active membership is required to use Eleeveon Center.");
+    const platformMembership = memberships.some(m => m.role === "developer" || m.role === "platform_team");
     // A "developer" membership at an arbitrary school must NEVER grant platform-wide access.
     // Configure this to the real Eleeveon account UUID on Render.
     const platformAccountId = String(process.env.ELEEVEON_PLATFORM_ACCOUNT_ID || "").trim();
@@ -185,7 +195,7 @@ export class SupportService {
 
   /** Original customer chats are private to their creator. Platform-led outreach is
    * shared only with the explicitly targeted account/user/membership scope. */
-  private async permittedTarget(accountId: string,userId: string,conversation: { accountId?: string|null; submittedByUserId?:string|null; metadata?:unknown }) {
+  private async permittedTarget(actor: AuthUser,accountId: string,userId: string,conversation: { accountId?: string|null; submittedByUserId?:string|null; metadata?:unknown }) {
     if(conversation.accountId!==accountId)return false;
     const meta=(conversation.metadata||{}) as Record<string,any>;
     if(meta.origin!=="platform_outreach") return meta.e2ee!==true || conversation.submittedByUserId===userId;
@@ -194,6 +204,10 @@ export class SupportService {
     if(target.scope==="account")return true;
     if(target.scope==="user")return true;
     if(target.scope==="role"){
+      const memberships = requestMemberships(actor, accountId, userId);
+      if (memberships) return memberships.some(m => m.role === String(target.role || "") &&
+        (!target.schoolId || m.schoolId === String(target.schoolId)) &&
+        (!target.branchId || m.branchId === String(target.branchId)));
       return Boolean(await this.prisma.userMembership.findFirst({where:{accountId,userId,active:true,status:"active",
         role:String(target.role||""),...(target.schoolId?{schoolId:String(target.schoolId)}:{}),
         ...(target.branchId?{branchId:String(target.branchId)}:{})},select:{id:true}}));
@@ -241,10 +255,15 @@ export class SupportService {
       subject:"Eleeveon secure conversation",description:"",assignedToUserId:a.userId,
       schoolId:target.schoolId||null,branchId:target.branchId||null,
       metadata:{origin:"platform_outreach",e2ee:true,target,createdByPlatformUserId:a.userId}}});
+    this.changed(created.accountId);
     return {conversation:{...created,organizationName:account.name}};
   }
 
-  async assertConversationAccess(actor: AuthUser, feedbackId: string) { await this.accessibleConversation(actor, feedbackId); }
+  async assertConversationAccess(actor: AuthUser, feedbackId: string) {
+    return (await this.accessibleConversation(actor, feedbackId)).conversation.accountId;
+  }
+
+  notifyCall(accountId: string | null) { this.changed(accountId, false, "SUPPORT_CALL"); }
 
   private async accessibleConversation(actor: AuthUser, feedbackId: string) {
     const access = await this.authorize(actor);
@@ -253,7 +272,7 @@ export class SupportService {
       include: { account: { select: { name: true } } },
     });
     if (!conversation) throw new NotFoundException("Support conversation not found.");
-    if (!access.platform && !await this.permittedTarget(access.accountId,access.userId,conversation)) {
+    if (!access.platform && !await this.permittedTarget(actor, access.accountId,access.userId,conversation)) {
       throw new ForbiddenException("This conversation is outside your assigned support audience.");
     }
     return { access, conversation };
@@ -272,9 +291,9 @@ export class SupportService {
       orderBy: { updatedAt: "desc" },
       take: 300,
     });
-    const allowed=access.platform?rows:(await Promise.all(rows.map(async row=>await this.permittedTarget(access.accountId,access.userId,row)?row:null))).filter((r):r is (typeof rows)[number]=>r!==null);
+    const allowed=access.platform?rows:(await Promise.all(rows.map(async row=>await this.permittedTarget(actor, access.accountId,access.userId,row)?row:null))).filter((r):r is (typeof rows)[number]=>r!==null);
     const shown = allowed.filter(row => !conversationPreference(row.metadata, access.userId).hiddenAt);
-    const unread = await this.unread(actor);
+    const unread = await this.unreadFor(access.userId, shown);
     const unreadById = new Map(unread.conversations.map(x => [x.id, x.unreadCount]));
     return { unreadTotal: unread.total, conversations: shown.map(({ messages, account, ...row }) => ({
       ...row,
@@ -370,6 +389,7 @@ export class SupportService {
           ...(pendingEncryptedDraft ? { pendingRecipientKeys: true } : {}) },
       },
     });
+    this.changed(created.accountId);
     return { conversation: { ...created, organizationName: account?.name || "School" } };
   }
 
@@ -448,6 +468,7 @@ export class SupportService {
         !access.platform && ["resolved", "closed"].includes(conversation.status) ? { status: "in_progress", closedAt: null, resolvedAt: null } :
           { updatedAt: new Date() },
     });
+    this.changed(conversation.accountId);
     return { message: { ...created, attachments: await this.expose(created.attachments) } };
   }
 
@@ -471,6 +492,7 @@ export class SupportService {
     await this.prisma.platformFeedbackStatusEvent.create({ data: {
       feedbackId, toStatus: status, changedByUserId: access.userId,
     } });
+    this.changed(updated.accountId);
     return { conversation: updated };
   }
 
@@ -489,6 +511,7 @@ export class SupportService {
         )
       WHERE id = ${feedbackId}
     `;
+    this.changed(access.accountId, true);
     return { ok: true, displayTitle: title };
   }
 
@@ -505,6 +528,7 @@ export class SupportService {
         )
       WHERE id = ${feedbackId}
     `;
+    this.changed(access.accountId, true);
     return { ok: true, feedbackId };
   }
 
@@ -525,6 +549,7 @@ export class SupportService {
         true
       ) WHERE id = ${feedbackId}
     `;
+    this.changed(access.accountId, true);
     return { ok: true, feedbackId, readAt: cutoff };
   }
 
@@ -537,32 +562,37 @@ export class SupportService {
       orderBy: { updatedAt: "desc" }, take: 300,
     });
     const allowed = access.platform ? rows : (await Promise.all(rows.map(async row =>
-      await this.permittedTarget(access.accountId, access.userId, row) ? row : null
+      await this.permittedTarget(actor, access.accountId, access.userId, row) ? row : null
     ))).filter((row): row is NonNullable<typeof row> => row !== null);
     const visible = allowed.filter(row => !conversationPreference(row.metadata, access.userId).hiddenAt);
+    return this.unreadFor(access.userId, visible);
+  }
+
+  // Input is already audience-filtered. PostgreSQL returns at most one count
+  // per visible thread. Do not transfer every message to count it in Nest.
+  private async unreadFor(userId: string, visible: { id: string; metadata: unknown }[]) {
     if (!visible.length) return { total: 0, conversations: [] as Array<{ id: string; unreadCount: number }> };
-    const metadataById = new Map(visible.map(row => [row.id, conversationPreference(row.metadata, access.userId)]));
-    const deletedById = new Map(visible.map(row => {
-      const meta = (row.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata))
-        ? row.metadata as Record<string, unknown> : {};
-      return [row.id, new Set(Array.isArray(meta.supportDeletedMessageIds)
-        ? meta.supportDeletedMessageIds.filter((id): id is string => typeof id === "string") : [])] as const;
-    }));
-    const messages = await this.prisma.platformFeedbackMessage.findMany({
-      where: { feedbackId: { in: visible.map(row => row.id) }, internal: false },
-      select: { id: true, feedbackId: true, authorUserId: true, createdAt: true },
+    const filters = visible.map(row => {
+      const pref = conversationPreference(row.metadata, userId);
+      const cutoff = Date.parse(pref.readAt || "");
+      const deleted = (row.metadata as { supportDeletedMessageIds?: unknown } | null)?.supportDeletedMessageIds;
+      const hidden = [ ...(Array.isArray(pref.hiddenMessageIds) ? pref.hiddenMessageIds : []),
+        ...(Array.isArray(deleted) ? deleted : []) ].filter(id => typeof id === "string");
+      return { id: row.id, cutoff: Number.isFinite(cutoff) ? new Date(cutoff).toISOString() : null, hidden };
     });
-    const counts = new Map(visible.map(row => [row.id, 0]));
-    for (const message of messages) {
-      if (message.authorUserId === access.userId) continue;
-      const pref = metadataById.get(message.feedbackId);
-      const readAtMs = pref?.readAt ? Date.parse(pref.readAt) : NaN;
-      if (Number.isFinite(readAtMs) && message.createdAt.getTime() <= readAtMs) continue;
-      if (pref?.hiddenMessageIds?.includes(message.id)) continue;
-      if (deletedById.get(message.feedbackId)?.has(message.id)) continue;
-      counts.set(message.feedbackId, (counts.get(message.feedbackId) || 0) + 1);
-    }
-    const conversations = visible.map(row => ({ id: row.id, unreadCount: counts.get(row.id) || 0 }));
+    const counts = await this.prisma.$queryRaw<Array<{ id: string; unread: number }>>`
+      WITH eleeveon_unread AS (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(filters)}::jsonb) AS x(id text, cutoff timestamptz, hidden jsonb)
+      )
+      SELECT x.id, count(*)::integer AS unread
+      FROM eleeveon_unread x JOIN public."PlatformFeedbackMessage" m ON m."feedbackId" = x.id
+      WHERE m.internal = false AND m."authorUserId" IS DISTINCT FROM ${userId}
+        AND (x.cutoff IS NULL OR m."createdAt" > (x.cutoff AT TIME ZONE 'UTC'))
+        AND NOT (x.hidden ? m.id)
+      GROUP BY x.id
+    `;
+    const byId = new Map(counts.map(row => [row.id, row.unread]));
+    const conversations = visible.map(row => ({ id: row.id, unreadCount: byId.get(row.id) ?? 0 }));
     return { total: conversations.reduce((sum, row) => sum + row.unreadCount, 0), conversations };
   }
 
@@ -584,12 +614,13 @@ export class SupportService {
         true
       ) WHERE id = ${feedbackId}
     `;
+    this.changed(access.accountId, true);
     return { ok: true, messageId, scope: "me" };
   }
 
   /** Sender-only deletion: destroy ciphertext while retaining a tombstone marker in the existing conversation metadata. */
   async deleteForEveryone(actor: AuthUser, feedbackId: string, messageId: string) {
-    const { access } = await this.accessibleConversation(actor, feedbackId);
+    const { access, conversation } = await this.accessibleConversation(actor, feedbackId);
     const message = await this.prisma.platformFeedbackMessage.findFirst({
       where: { id: messageId, feedbackId, internal: false },
     });
@@ -608,6 +639,7 @@ export class SupportService {
       await tx.platformFeedbackMessage.update({ where: { id: messageId }, data: { body: "", attachments: [] } });
     });
     await Promise.allSettled(attachments.map(item => this.storage.remove(item.storageKey)));
+    this.changed(conversation.accountId);
     return { ok: true, messageId, scope: "everyone" };
   }
 }

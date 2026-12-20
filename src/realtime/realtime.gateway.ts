@@ -116,6 +116,8 @@ export class RealtimeGateway
           accountId:
             user.accountId,
           deviceId,
+          // A server without shared fanout can decline to advertise reliable live delivery.
+          idlePushV1: process.env.ELEEVEON_REALTIME_MODE !== "fallback",
           at: Date.now(),
         },
       );
