@@ -198,7 +198,7 @@ export class SupportService {
   private async permittedTarget(actor: AuthUser,accountId: string,userId: string,conversation: { accountId?: string|null; submittedByUserId?:string|null; metadata?:unknown }) {
     if(conversation.accountId!==accountId)return false;
     const meta=(conversation.metadata||{}) as Record<string,any>;
-    if(meta.origin!=="platform_outreach") return meta.e2ee!==true || conversation.submittedByUserId===userId;
+    if(meta.origin!=="platform_outreach") return meta.origin === "eleeveon_center" || meta.e2ee === true ? conversation.submittedByUserId === userId : true;
     const target=meta.target||{};
     if(target.scope==="user"&&target.userId!==userId)return false;
     if(target.scope==="account")return true;
@@ -254,7 +254,7 @@ export class SupportService {
     const created=await this.prisma.platformFeedback.create({data:{accountId:targetAccountId,type:"support_request",status:"submitted",
       subject:"Eleeveon secure conversation",description:"",assignedToUserId:a.userId,
       schoolId:target.schoolId||null,branchId:target.branchId||null,
-      metadata:{origin:"platform_outreach",e2ee:true,target,createdByPlatformUserId:a.userId}}});
+      metadata:{origin:"platform_outreach",e2ee:false,target,createdByPlatformUserId:a.userId}}});
     this.changed(created.accountId);
     return {conversation:{...created,organizationName:account.name}};
   }
@@ -347,8 +347,6 @@ export class SupportService {
         const envelope = decodeEnvelope(body, requestedId, `${requestedId}-opening`);
         await this.verifyEncryptedAuthor(access, envelope);
       }
-    } else if (type === "support_request") {
-      throw new BadRequestException("Support chats require end-to-end encryption. Please update the Eleeveon app.");
     }
     if ((!subject && !encrypted) || (!body && !pendingEncryptedDraft)) {
       throw new BadRequestException("Enter a subject and message to start a conversation.");
@@ -410,8 +408,8 @@ export class SupportService {
   async send(actor: AuthUser, feedbackId: string, bodyInput: string | undefined, file?: SupportFile, clientId?: string, encrypted = false, uploadId?:string) {
     const { access, conversation } = await this.accessibleConversation(actor, feedbackId);
     const body = text(bodyInput, 250000);
-    if (!encrypted || !clientId || !UUID_RE.test(clientId)) {
-      throw new BadRequestException("Support replies must be end-to-end encrypted. Update the Eleeveon app to send messages.");
+    if (!clientId || !UUID_RE.test(clientId)) {
+      throw new BadRequestException("A valid message identifier is required.");
     }
     if (encrypted) {
       if (!clientId || !UUID_RE.test(clientId)) throw new BadRequestException("Encrypted messages need a client ID.");
@@ -435,6 +433,7 @@ export class SupportService {
     // orphaned file in Supabase. Direct signed uploads are separately reserved.
     let reservation: {id:string;storageKey:string;expectedBytes:number}|null=null;
     if(uploadId){
+      if (!encrypted) throw new BadRequestException("Use multipart upload for ordinary attachments.");
       if(file?.buffer?.length)throw new BadRequestException("Choose either a direct upload or multipart upload.");
       reservation=await this.prisma.eleeveonSupportDirectUpload.findFirst({where:{id:uploadId,feedbackId,userId:access.userId,messageId:clientId,consumedAt:null,expiresAt:{gt:new Date()}},select:{id:true,storageKey:true,expectedBytes:true}});
       if(!reservation)throw new ForbiddenException("Upload reservation expired or belongs to another message.");

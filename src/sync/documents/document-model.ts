@@ -82,7 +82,6 @@ export function fieldsFor(kind:DocumentKind,raw:unknown):DocumentFields {
  if(materialInfo&&kind!=="material")fail("Invalid teaching material content.");
  if(lessonPlan&&(kind!=="lesson_note"||richContent||questionSet))fail("Invalid structured lesson content.");
  if(questionSet&&(kind!=="test"&&kind!=="question_bank"||richContent))fail("Invalid structured test content.");
- if(kind==="question_bank"&&!questionSet)fail("Add a question collection.");
  const effective=pageLayout??legacyPageLayout(questionSet?.layout);
  const documents=[...(richContent?[richContent]:[]),...(questionSet?.sections.flatMap(s=>s.questions.map(q=>q.prompt))??[]),...(lessonPlan?.sections.map(s=>s.content)??[])];
  if(documents.some(doc=>doc.blocks.some(b=>b.type==="layout_break"&&b.kind==="section"&&!columnsFit(effective,b.columns))))fail("A section has columns too narrow for this paper. Change the section or page layout.");
