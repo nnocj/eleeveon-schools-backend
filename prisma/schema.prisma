@@ -2684,3 +2684,15 @@ model SchoolsGoogleLinkRate {
 
   @@index([expiresAt])
 }
+
+model SupportHelpTutorial {
+  id           String  @id @default(uuid())
+  title        String
+  category     String
+  instructions String  @default("")
+  video        String  @default("")
+  roles        Json    @default("[]") @db.JsonB
+  published    Boolean @default(false)
+
+  @@map("eleeveon_help_tutorial")
+}
