@@ -18,6 +18,7 @@ const maxSize = Number(process.env.SUPPORT_MAX_FILE_SIZE_BYTES || 15 * 1024 * 10
 export class SupportController {
   constructor(private readonly tutorials: SupportTutorialsService, private readonly support: SupportService, private readonly surveys: SupportSurveysService, private readonly live: SupportLiveService, private readonly links: SupportDeviceLinksService, private readonly backgrounds: SupportBackgroundsService) {}
   @Get("tutorials") tutorialList(@Req() req:RequestWithUser,@Query("admin") admin?:string){return this.tutorials.list(req.user,admin==="true");}
+  @Delete("tutorials/:id") tutorialRemove(@Req() req:RequestWithUser,@Param("id") id:string){return this.tutorials.remove(req.user,id);}
   @Post("tutorials") tutorialSave(@Req() req:RequestWithUser,@Body() body:Record<string,unknown>){return this.tutorials.save(req.user,body||{});}
   @Get("calls/config") callConfig(@Req() req:RequestWithUser){return this.live.iceConfig(req.user);}
   @Post("conversations/:id/presence") heartbeat(@Req() req:RequestWithUser,@Param("id") id:string,@Body("activity") activity:string,@Body("includePresence") includePresence?:boolean){return this.live.heartbeat(req.user,id,activity,includePresence===true);}
