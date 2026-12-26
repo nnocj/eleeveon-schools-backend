@@ -1,3 +1,4 @@
+import { narrowWorkspaceRecords } from "./progressive-workspace-scope";
 import { requestMemberships } from "../auth/request-authorization";
 import { MATERIAL_FORMAT_VERSION, sameMaterialFile, type MaterialAttachment } from "./documents/material-model";
 import { uploadMaterialBytes, materialDownloadUrl, removeMaterialBytes, type MaterialUploadFile } from "./documents/material-storage";
@@ -1030,7 +1031,7 @@ export class SyncService {
     dto: WorkspaceBootstrapDto,
   ) {
     // Strict opt-in: older frontend builds receive the original full bundle.
-    if (dto.pageSize !== undefined || Boolean(dto.cursor)) {
+    if (dto.pageSize !== undefined || Boolean(dto.cursor) || dto.manifestOnly || dto.recordIds || dto.classId || dto.classSubjectId) {
       return this.workspaceBootstrapPaged(actor, dto);
     }
 
@@ -1304,6 +1305,16 @@ export class SyncService {
       ? [...new Set(requested as string[])].sort()
       : roleTables;
     const selected = new Set(tables);
+    const progressive = dto.manifestOnly === true || Array.isArray(dto.recordIds);
+    const focusClass = this.cleanId(dto.classId);
+    const focusSubject = this.cleanId(dto.classSubjectId);
+    if ((dto.classId && !focusClass) || (dto.classSubjectId && (!focusSubject || !focusClass)) ||
+        ((focusClass || focusSubject) && !progressive) ||
+        (progressive && (!requested.length || (dto.manifestOnly && dto.recordIds) ||
+          (dto.recordIds && (!dto.snapshotRevision || !dto.recordIds.length || dto.cursor))))) {
+      throw new BadRequestException("Invalid progressive workspace request.");
+    }
+
     const pageSize = Number(dto.pageSize ?? 150);
     if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
       throw new BadRequestException("pageSize must be between 1 and 500.");
@@ -1317,9 +1328,16 @@ export class SyncService {
     const identityOnly = tables.every(table =>
       ["schools", "branches", "schoolBranchSettings"].includes(table),
     );
-    const candidateTables = identityOnly
+    let candidateTables = identityOnly
       ? roleTables.filter(table => ["schools", "branches", "schoolBranchSettings", "academicPeriods"].includes(table))
       : this.scopedCandidateTables(role, roleTables, tables, true);
+    if (progressive && tables.includes("mediaAssets")) {
+      candidateTables = [...new Set([...this.scopedCandidateTables(role,roleTables,tables.filter(t=>t!=="mediaAssets"),true),"mediaAssets"])];
+    }
+    if (focusClass) {
+      const dependencies = ["classes","classSubjects","students","studentEnrollments","studentParents","reportCards","studentFeeInvoices","studentRequirements","announcements"];
+      candidateTables = [...new Set([...candidateTables, ...dependencies.filter(t => allowed.has(t))])];
+    }
     const scope: WorkspaceReadScope = {
       role, schoolId, branchId, teacherId, studentId, parentId,
     };
@@ -1339,7 +1357,13 @@ export class SyncService {
                  ELSE jsonb_strip_nulls(jsonb_build_object(
                    'id', "payload"->'id', 'schoolId', "payload"->'schoolId',
                    'branchId', "payload"->'branchId', 'ownerTable', "payload"->'ownerTable',
-                   'ownerId', "payload"->'ownerId'
+                   'ownerId', "payload"->'ownerId',
+                   'classId', "payload"->'classId', 'currentClassId', "payload"->'currentClassId',
+                   'classSubjectId', "payload"->'classSubjectId', 'subjectId', "payload"->'subjectId',
+                   'studentId', "payload"->'studentId', 'parentId', "payload"->'parentId',
+                   'reportCardId', "payload"->'reportCardId', 'invoiceId', "payload"->'invoiceId',
+                   'studentFeeInvoiceId', "payload"->'studentFeeInvoiceId',
+                   'studentRequirementId', "payload"->'studentRequirementId', 'announcementId', "payload"->'announcementId'
                  )) END AS "payload"
           FROM public."SyncRecord"
           WHERE "accountId" = ${accountId}
@@ -1350,14 +1374,23 @@ export class SyncService {
             orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
           });
       const roleScoped = this.filterWorkspaceBootstrapRecords(candidates, scope);
-      const eligible = roleScoped.filter((record) => selected.has(record.tableName));
+      if (focusClass && !roleScoped.some(r => r.tableName === "classes" && !r.isDeleted &&
+          this.cleanId(r.payload?.id || r.localId) === focusClass)) {
+        throw new ForbiddenException("Class is not available for this workspace.");
+      }
+      if (focusSubject && !roleScoped.some(r => r.tableName === "classSubjects" && !r.isDeleted &&
+          this.cleanId(r.payload?.id || r.localId) === focusSubject && r.payload?.classId === focusClass)) {
+        throw new ForbiddenException("Class subject is not available for this workspace.");
+      }
+      const focused = focusClass ? narrowWorkspaceRecords(roleScoped, focusClass, focusSubject) : roleScoped;
+      const eligible = focused.filter((record) => selected.has(record.tableName));
 
       // The role/table authorization and this ordered record-set digest bind
       // every page. Invalidated snapshots restart rather than skip records.
       const scopeKey = [
         accountId, membership.id, role, schoolId || "", branchId || "",
         teacherId || "", studentId || "", parentId || "", tables.join(","),
-      ].join("|");
+      ].concat(progressive ? ["phase11", focusClass || "", focusSubject || ""] : []).join("|");
       const revision = createHash("sha256")
         .update(scopeKey)
         .update(JSON.stringify(eligible.map((record) => [
@@ -1400,7 +1433,7 @@ export class SyncService {
           decoded.pageSize !== pageSize ||
           !Number.isSafeInteger(decoded.offset) ||
           (decoded.offset ?? -1) < 0 ||
-          (decoded.offset ?? 0) >= eligible.length
+          (decoded.offset ?? 0) > Number.MAX_SAFE_INTEGER
         ) {
           throw new BadRequestException(
             "Workspace cursor does not match the requested membership, tables or page size.",
@@ -1412,11 +1445,19 @@ export class SyncService {
           );
         }
         offset = decoded.offset!;
+        if (offset >= eligible.length) throw new BadRequestException("WORKSPACE_SNAPSHOT_CHANGED: Reconcile saved records.");
       }
 
-      const selectedPage = eligible.slice(offset, offset + pageSize);
+      if (dto.snapshotRevision && dto.snapshotRevision !== revision) {
+        throw new BadRequestException("WORKSPACE_SNAPSHOT_CHANGED: Reconcile saved records.");
+      }
+      const ids = dto.recordIds ? new Set(dto.recordIds) : null;
+      const selectedPage = ids ? eligible.filter(row => ids.has(row.id)) : eligible.slice(offset, offset + pageSize);
+      if (ids && (selectedPage.length !== ids.size || ids.size !== dto.recordIds!.length)) {
+        throw new ForbiddenException("Requested records are not in the authorized snapshot.");
+      }
       let page = selectedPage;
-      if (compact && selectedPage.length) {
+      if (compact && selectedPage.length && !dto.manifestOnly) {
         // Read the full page under the same repeatable-read snapshot. Preserve
         // the exact order used by the revision and opaque page token.
         const full = await tx.syncRecord.findMany({
@@ -1433,7 +1474,7 @@ export class SyncService {
           return record;
         });
       }
-      const hasMore = offset + page.length < eligible.length;
+      const hasMore = !ids && offset + page.length < eligible.length;
       const nextCursor = hasMore
         ? Buffer.from(JSON.stringify({
             v: 1, scopeKey: cursorScopeKey, revision, offset: offset + page.length, pageSize,
@@ -1462,7 +1503,7 @@ export class SyncService {
     // Every record still gets the original tenant/integrity check. Read the
     // same authenticated membership scope once per page, not once per row.
     const pageScope = await this.actorTenantScope(actor, true);
-    for (const record of page) {
+    for (const record of dto.manifestOnly ? [] : page) {
       const integrity = await this.validateStoredPullRecord(
         actor, record, accountId, pageScope,
       );
@@ -1490,7 +1531,7 @@ export class SyncService {
       scope,
     );
 
-    const platformCache = offset === 0
+    const platformCache = !progressive && offset === 0
       ? await this.lightweightWorkspacePlatformCache(actor, accountId)
       : { records: [] as any[] };
 
@@ -1525,13 +1566,21 @@ export class SyncService {
       schoolBranchSettings: workspace.settings,
       requiredTables: tables,
       roleRequiredTables: roleTables,
-      allRoleTablesRequested: tables.length === roleTables.length,
+      allRoleTablesRequested: !progressive && tables.length === roleTables.length,
       completed: !hasMore,
       hasMore,
       nextCursor,
       pageSize,
       pageOffset: offset,
       records,
+      ...(progressive ? {
+        progressive: true,
+        classId: focusClass || null, classSubjectId: focusSubject || null,
+        ...(dto.manifestOnly ? { recordManifest: page.map(r => ({
+          cloudId: r.id, localId: r.localId, tableName: r.tableName,
+          version: r.version, updatedAt: Number(r.updatedAt), isDeleted: Boolean(r.isDeleted),
+        })) } : {}),
+      } : {}),
       cacheRecords: platformCache.records,
       quarantineRecords,
       changedTables: [...changedTables],

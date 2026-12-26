@@ -78,6 +78,7 @@ export function fieldsFor(kind:DocumentKind,raw:unknown):DocumentFields {
  const questionSet=v.questionSet===undefined?undefined:validateQuestionSet(v.questionSet);
  const lessonPlan=v.lessonPlan===undefined?undefined:validateLessonPlan(v.lessonPlan);
  const pageLayout=v.pageLayout===undefined?undefined:validatePageLayout(v.pageLayout);
+ if(pageLayout?.publication&&kind!=="test")fail("Examination formats are only available for test papers.");
  const materialInfo=v.materialInfo===undefined?undefined:validateMaterialInfo(v.materialInfo);
  if(materialInfo&&kind!=="material")fail("Invalid teaching material content.");
  if(lessonPlan&&(kind!=="lesson_note"||richContent||questionSet))fail("Invalid structured lesson content.");
@@ -147,7 +148,7 @@ export function prepareDocument(scope:DocumentScope,actorId:string,command:Docum
  if(!previous&&command.operation==="delete")fail("Document no longer exists.");
  if(command.operation==="save"&&Math.max(highestRichVersion(previous),highestRichVersion(command.fields))>(command.richFormatVersion??1))fail("Update the app before editing this formatted document.");
  // Older clients must not silently strip saved paper preferences.
- if(previous?.pageLayout&&command.operation==="save"&&(["firstPageHeading","paperColor","textColor","showWatermark"] as const).some(key=>previous.pageLayout?.[key]!==undefined&&command.fields.pageLayout?.[key]===undefined))fail("Update the app before editing this document's saved page settings.");
+ if(previous?.pageLayout&&command.operation==="save"&&(["firstPageHeading","paperColor","textColor","showWatermark","publication"] as const).some(key=>previous.pageLayout?.[key]!==undefined&&command.fields.pageLayout?.[key]===undefined))fail("Update the app before editing this document's saved page settings.");
  if(previous?.materialInfo&&command.operation==="save"&&!command.fields.materialInfo)fail("Update the app before editing this resource.");
  if(previous?.lessonPlan&&command.operation==="save"&&!command.fields.lessonPlan)fail("Update the app before editing this structured lesson.");
  if(usesExamFormat(previous?.questionSet)&&command.operation==="save"&&!usesExamFormat(command.fields.questionSet))fail("Update the app before editing this formatted examination.");

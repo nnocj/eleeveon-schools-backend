@@ -218,6 +218,29 @@ export class WorkspaceBootstrapDto {
   @IsString({ each: true })
   tableNames?: string[];
 
+  /** Phase 11: a role-authorized, resumable manifest and exact payload subset. */
+  @IsOptional()
+  @IsBoolean()
+  manifestOnly?: boolean;
+
+  @IsOptional()
+  @IsString()
+  classId?: string;
+
+  @IsOptional()
+  @IsString()
+  classSubjectId?: string;
+
+  @IsOptional()
+  @IsString()
+  snapshotRevision?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(150)
+  @IsString({ each: true })
+  recordIds?: string[];
+
   /** Opt in to bounded network responses; 1–500 records. */
   @IsOptional()
   @Type(() => Number)

@@ -2,6 +2,7 @@ import {BadRequestException,ForbiddenException,Injectable,NotFoundException} fro
 import {Prisma} from "@prisma/client";
 import {PrismaService} from "../prisma/prisma.service";
 import type {AuthUser} from "../common/auth-user";
+import {EXAM_DESIGN_KIND,validateExamDesign} from "../sync/documents/exam-publication-design";
 import {isAcademicKind,validateAcademicDesign} from "./academic-design";
 function id(value:unknown){if(typeof value!=="string"||!value.trim()||value.length>128||!/^[-\w]+$/.test(value))throw new BadRequestException("Invalid template scope.");return value;}
 function object(v:unknown){return v&&typeof v==="object"&&!Array.isArray(v)?v as Record<string,unknown>:{};}
@@ -16,7 +17,7 @@ export class AcademicTemplatesService{
  constructor(private readonly db:PrismaService){}
  async list(actor:AuthUser,schoolId:unknown,branchId:unknown,kind:unknown){
   const scope=academicTemplateScope(actor,schoolId,branchId);
-  if(!isAcademicKind(kind))throw new BadRequestException("Choose an academic document type.");
+  if(!isAcademicKind(kind)&&kind!==EXAM_DESIGN_KIND)throw new BadRequestException("Choose an academic document type.");
   return this.db.schoolAcademicTemplate.findMany({where:{...scope,kind,archived:false},select:meta,take:100,orderBy:{updatedAt:"desc"}});
  }
  async get(actor:AuthUser,schoolId:unknown,branchId:unknown,templateId:unknown){
@@ -27,7 +28,7 @@ export class AcademicTemplatesService{
  }
  async publish(actor:AuthUser,input:unknown){
   const p=object(input),scope=academicTemplateScope(actor,p.schoolId,p.branchId,true);
-  let design;try{design=validateAcademicDesign(p.design,true);}catch(e){throw new BadRequestException(e instanceof Error?e.message:"Invalid template.");}
+  let design;try{design=object(p.design).kind===EXAM_DESIGN_KIND?validateExamDesign(p.design,true):validateAcademicDesign(p.design,true);}catch(e){throw new BadRequestException(e instanceof Error?e.message:"Invalid template.");}
   const where={accountId_schoolId_branchId_designId:{...scope,designId:design.id}};
   const prior=await this.db.schoolAcademicTemplate.findUnique({where,select:{id:true,kind:true}});
   if(prior&&prior.kind!==design.kind)throw new BadRequestException("Duplicate the design before changing its document type.");
