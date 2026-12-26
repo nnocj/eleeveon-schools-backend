@@ -1,11 +1,13 @@
 import {FeatureGuard} from "../entitlements/feature.guard";
 import {RequireFeature} from "../entitlements/decorators/require-feature.decorator";
-import {Body,Controller,Get,Header,Param,Post,Query,Req,UseGuards} from "@nestjs/common";
+import {Body,Controller,Get,Header,Param,Post,Query,Req,UseGuards,UseFilters} from "@nestjs/common";
 import {JwtAuthGuard} from "../auth/jwt-auth.guard";
 import type {AuthRequest} from "../common/auth-user";
+import {CertificateStorageFilter} from "./certificate-storage.filter";
 import {CertificatesService} from "./certificates.service";
 @Controller("certificates")
 @UseGuards(JwtAuthGuard)
+@UseFilters(CertificateStorageFilter)
 export class CertificatesController{
  constructor(private readonly service:CertificatesService){}
  @Get("templates") @Header("Cache-Control","private, no-store")
@@ -24,6 +26,7 @@ export class CertificatesController{
  revoke(@Req() req:AuthRequest,@Body() body:unknown){return this.service.revoke(req.user,body);}
 }
 @Controller("certificates/verify")
+@UseFilters(CertificateStorageFilter)
 export class PublicCertificateController{
  constructor(private readonly service:CertificatesService){}
  @Get(":token") @Header("Cache-Control","no-store") @Header("X-Robots-Tag","noindex, nofollow")

@@ -32,7 +32,11 @@ export function resolveGradeRule(
   const active=[...rules].filter(activeRule).sort((left,right)=>Number(left.order??0)-Number(right.order??0));
   if(!Number.isFinite(percentage))return undefined;
   return active.find(rule=>percentage>=Number(rule.minScore)&&percentage<=Number(rule.maxScore))
-    ?? active.find(rule=>Number.isInteger(Number(rule.maxScore))&&percentage>Number(rule.maxScore)&&percentage<Number(rule.maxScore)+1&&active.some(next=>Number(next.minScore)===Number(rule.maxScore)+1));
+    ?? active.find(rule=>{
+      const end=Number(rule.maxScore),nextStart=Number.isInteger(end)?end+1:Math.ceil(end);
+      const adjacent=Number.isInteger(end)||Math.abs(end-(nextStart-.01))<1e-9;
+      return adjacent&&percentage>end&&percentage<nextStart&&active.some(next=>Number(next.minScore)===nextStart);
+    });
 }
 
 export function computeStudentSubjectAssessment(
