@@ -2696,3 +2696,108 @@ model SupportHelpTutorial {
 
   @@map("eleeveon_help_tutorial")
 }
+
+// Eleeveon Schools educational awards, separate from subscription/license certificates.
+model SchoolCertificateTemplate {
+  id        String   @id @default(uuid())
+  accountId String
+  schoolId  String
+  branchId  String
+  design    Json
+  name      String
+  createdBy String
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+  @@index([accountId, schoolId, branchId, updatedAt])
+}
+
+model SchoolCertificateBatch {
+  id          String   @id @default(uuid())
+  accountId   String
+  schoolId    String
+  branchId    String
+  requestId   String
+  requestHash String
+  templateName String
+  design      Json
+  schoolName  String
+  branchName  String
+  award       String
+  awardDate   String
+  issuedBy    String
+  issuedAt    DateTime @default(now())
+  certificates SchoolCertificate[]
+  @@unique([accountId, schoolId, branchId, requestId])
+  @@index([accountId, schoolId, branchId, issuedAt])
+}
+
+model SchoolCertificate {
+  id          String   @id @default(uuid())
+  batchId     String
+  accountId   String
+  schoolId    String
+  branchId    String
+  recipientType String
+  recipientId String?
+  recipientName String
+  admissionNumber String?
+  className   String?
+  certificateNumber String @unique
+  publicToken String   @unique
+  showNamePublicly Boolean @default(false)
+  status      String   @default("active")
+  issuedAt    DateTime @default(now())
+  revokedAt   DateTime?
+  revokedBy   String?
+  revocationReason String?
+  batch       SchoolCertificateBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  @@index([accountId, schoolId, branchId, issuedAt])
+  @@index([accountId, schoolId, branchId, status])
+  @@index([batchId])
+}
+
+// Branch-published custom academic designs. Contains templates, not student report data.
+model SchoolAcademicTemplate {
+  id String @id @default(uuid())
+  accountId String
+  schoolId String
+  branchId String
+  designId String
+  kind String
+  name String
+  design Json
+  archived Boolean @default(false)
+  createdBy String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([accountId, schoolId, branchId, designId])
+  @@index([accountId, schoolId, branchId, kind, archived, updatedAt])
+}
+
+// Phase 7 private, direct-upload Hub tutorial attachments. Not school sync records.
+model SupportHelpResource {
+  id          String   @id @default(uuid())
+  tutorialId  String
+  name        String
+  mimeType    String
+  sizeBytes   Int
+  storageKey  String   @unique
+  status      String   @default("pending")
+  createdBy   String
+  createdAt   DateTime @default(now())
+  expiresAt   DateTime
+  @@index([tutorialId, status])
+}
+
+model SchoolAcademicTemplateAssignment {
+  id         String @id @default(uuid())
+  accountId  String
+  schoolId   String
+  branchId   String
+  classId    String
+  kind       String
+  templateId String
+  updatedAt  DateTime @updatedAt
+  @@unique([accountId, schoolId, branchId, classId, kind], map: "SchoolAcademicTemplateAssignment_accountId_schoolId_branch_key")
+  @@index([accountId, schoolId, branchId, kind], map: "SchoolAcademicTemplateAssignment_accountId_schoolId_branch_idx")
+}

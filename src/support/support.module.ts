@@ -1,3 +1,4 @@
+import { TutorialStorageService } from "./tutorial-storage.service";
 import { SupportTutorialsService } from "./support-tutorials.service";
 import { Module } from "@nestjs/common";
 import { PrismaModule } from "../prisma/prisma.module";
@@ -12,6 +13,6 @@ import { SupportBackgroundsService } from "./support-backgrounds.service";
 @Module({
   imports: [PrismaModule],
   controllers: [SupportController],
-  providers: [SupportTutorialsService, SupportService, SupportStorageService, SupportSurveysService, SupportLiveService, SupportDeviceLinksService, SupportBackgroundsService],
+  providers: [TutorialStorageService, SupportTutorialsService, SupportService, SupportStorageService, SupportSurveysService, SupportLiveService, SupportDeviceLinksService, SupportBackgroundsService],
 })
 export class SupportModule {}

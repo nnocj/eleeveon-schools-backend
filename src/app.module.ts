@@ -23,6 +23,8 @@ import { MediaModule } from "./media/media.module";
 import { RealtimeModule } from "./realtime/realtime.module";
 import { SyncModule } from "./sync/sync.module";
 import { IdentityModule } from "./identity/identity.module";
+import { AcademicTemplatesModule } from "./academic-templates/academic-templates.module";
+import { CertificatesModule } from "./certificates/certificates.module";
 import { PublicWebsitesModule } from "./public-websites/public-websites.module";
 
 // Eleeveon Hub
@@ -59,6 +61,8 @@ import { DriveModule } from "./drive/drive.module";
     RealtimeModule,
     SyncModule,
     IdentityModule,
+    CertificatesModule,
+    AcademicTemplatesModule,
     PublicWebsitesModule,
 
     // Hub: chat, devices, history, surveys, calls, backgrounds

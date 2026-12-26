@@ -29,20 +29,10 @@ export function resolveGradeRule(
   percentage: number,
   rules: GradeRule[],
 ): GradeRule | undefined {
-  return [...rules]
-    .filter(activeRule)
-    .sort(
-      (left, right) =>
-        Number(left.order ?? 0) -
-        Number(right.order ?? 0),
-    )
-    .find(
-      (rule) =>
-        percentage >=
-          Number(rule.minScore) &&
-        percentage <=
-          Number(rule.maxScore),
-    );
+  const active=[...rules].filter(activeRule).sort((left,right)=>Number(left.order??0)-Number(right.order??0));
+  if(!Number.isFinite(percentage))return undefined;
+  return active.find(rule=>percentage>=Number(rule.minScore)&&percentage<=Number(rule.maxScore))
+    ?? active.find(rule=>Number.isInteger(Number(rule.maxScore))&&percentage>Number(rule.maxScore)&&percentage<Number(rule.maxScore)+1&&active.some(next=>Number(next.minScore)===Number(rule.maxScore)+1));
 }
 
 export function computeStudentSubjectAssessment(

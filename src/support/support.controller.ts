@@ -1,6 +1,6 @@
 import { SupportTutorialsService } from "./support-tutorials.service";
 /** Eleeveon support controller: authenticated chat, read receipts, and deletion. */
-import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Delete, Get, Header, Param, Patch, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import { memoryStorage } from "multer";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
@@ -17,9 +17,14 @@ const maxSize = Number(process.env.SUPPORT_MAX_FILE_SIZE_BYTES || 15 * 1024 * 10
 @UseGuards(JwtAuthGuard)
 export class SupportController {
   constructor(private readonly tutorials: SupportTutorialsService, private readonly support: SupportService, private readonly surveys: SupportSurveysService, private readonly live: SupportLiveService, private readonly links: SupportDeviceLinksService, private readonly backgrounds: SupportBackgroundsService) {}
-  @Get("tutorials") tutorialList(@Req() req:RequestWithUser,@Query("admin") admin?:string){return this.tutorials.list(req.user,admin==="true");}
+  @Get("tutorials") @Header("Cache-Control","private, no-store") tutorialList(@Req() req:RequestWithUser,@Query("admin") admin?:string){return this.tutorials.list(req.user,admin==="true");}
   @Delete("tutorials/:id") tutorialRemove(@Req() req:RequestWithUser,@Param("id") id:string){return this.tutorials.remove(req.user,id);}
   @Post("tutorials") tutorialSave(@Req() req:RequestWithUser,@Body() body:Record<string,unknown>){return this.tutorials.save(req.user,body||{});}
+  @Post("tutorials/:id/resources") @Header("Cache-Control","private, no-store") tutorialReserve(@Req() req:RequestWithUser,@Param("id") id:string,@Body() body:Record<string,unknown>){return this.tutorials.reserve(req.user,id,body||{});}
+  @Post("tutorials/:id/resources/:rid/confirm") tutorialConfirm(@Req() req:RequestWithUser,@Param("id") id:string,@Param("rid") rid:string){return this.tutorials.confirm(req.user,id,rid);}
+  @Get("tutorials/:id/resources/:rid/url") @Header("Cache-Control","private, no-store") tutorialUrl(@Req() req:RequestWithUser,@Param("id") id:string,@Param("rid") rid:string,@Query("download") download?:string){return this.tutorials.url(req.user,id,rid,download==="true");}
+  @Delete("tutorials/:id/resources/:rid") tutorialRemoveResource(@Req() req:RequestWithUser,@Param("id") id:string,@Param("rid") rid:string){return this.tutorials.removeResource(req.user,id,rid);}
+
   @Get("calls/config") callConfig(@Req() req:RequestWithUser){return this.live.iceConfig(req.user);}
   @Post("conversations/:id/presence") heartbeat(@Req() req:RequestWithUser,@Param("id") id:string,@Body("activity") activity:string,@Body("includePresence") includePresence?:boolean){return this.live.heartbeat(req.user,id,activity,includePresence===true);}
   @Get("conversations/:id/presence") presence(@Req() req:RequestWithUser,@Param("id") id:string){return this.live.presence(req.user,id);}
