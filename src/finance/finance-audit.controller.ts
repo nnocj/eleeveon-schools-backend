@@ -1,11 +1,12 @@
-import { STUDENT_AUDIT_MODULE, TEACHER_AUDIT_MODULE, peopleAuditModule } from "../audit/record-audit-write";
+import {recordHistoryProjection} from "../audit/record-history";
+import { STUDENT_AUDIT_MODULE, TEACHER_AUDIT_MODULE, STUDENT_AUDIT_TABLES, TEACHER_AUDIT_TABLES, peopleAuditModule } from "../audit/record-audit-write";
 import { BadRequestException, Controller, ForbiddenException, Get, Query, Req, UseGuards } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import type { AuthUser } from "../common/auth-user";
 import { PrismaService } from "../prisma/prisma.service";
 import { FINANCE_AUDIT_MODULE, isFinanceAuditTable } from "./finance-audit-write";
-import { financeReconciliation, RECONCILIATION_TABLES, type AuditRow } from "./finance-audit-core";
+import { financeReconciliation, FINANCE_AUDIT_TABLES, RECONCILIATION_TABLES, type AuditRow } from "./finance-audit-core";
 
 @UseGuards(JwtAuthGuard)
 @Controller("finance/audit")
@@ -43,6 +44,31 @@ export class FinanceAuditController {
       select:{id:true,createdAt:true,actorUserId:true,actorEmail:true,actorRole:true,action:true,entityType:true,entityId:true,before:true,after:true,metadata:true,deviceId:true}});
     const events=result.slice(0,50);
     return {...scope,events,nextCursor:result.length>50?events[events.length-1].id:null};
+  }
+  // Existing saved records are evidence of retained metadata, not historic event logs.
+  @Get("records")
+  async records(@Req() req:{user:AuthUser},@Query("membershipId") membershipId?:string,@Query("area") area="finance",
+    @Query("table") table?:string,@Query("record") record?:string,@Query("from") from?:string,@Query("to") to?:string,@Query("cursor") cursor?:string){
+    const tables:readonly string[]=area==="finance"?FINANCE_AUDIT_TABLES:area==="students"?STUDENT_AUDIT_TABLES:area==="teachers"?TEACHER_AUDIT_TABLES:[];
+    if(!tables.length||table&&!tables.includes(table))throw new BadRequestException("Unknown audit record type.");
+    if(record&&record.length>200||cursor&&cursor.length>100)throw new BadRequestException("Invalid history filter.");
+    const scope=await this.scope(req.user,membershipId,area!=="finance");
+    const day=(s:string)=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||!Number.isFinite(Date.parse(s))||new Date(s).toISOString().slice(0,10)!==s)throw new BadRequestException("Invalid date filter.");return new Date(s+"T00:00:00.000Z");};
+    const start=from?day(from):undefined,end=to?new Date(day(to).getTime()+86400000):undefined;
+    if(start&&end&&start>=end)throw new BadRequestException("Start date must precede end date.");
+    const filters:Prisma.SyncRecordWhereInput[]=[{payload:{path:["schoolId"],equals:scope.schoolId}},{payload:{path:["branchId"],equals:scope.branchId}}];
+    if(area==="teachers")filters.push({OR:[{tableName:{not:"classSubjects"}},{tableName:"classSubjects",payload:{path:["teacherId"],string_contains:"",not:""}}]});
+    if(record)filters.push({OR:[{localId:record},{id:record},{cloudId:record}]});
+    const where:Prisma.SyncRecordWhereInput={accountId:scope.accountId,tableName:table||{in:[...tables]},AND:filters,...(start||end?{createdAt:{gte:start,lt:end}}:{})};
+    if(cursor){
+      const prior=await this.prisma.syncRecord.findFirst({where:{AND:[where,{id:cursor}]},select:{id:true,createdAt:true}});
+      if(!prior)throw new BadRequestException("Record history page expired; start again.");
+      filters.push({OR:[{createdAt:{lt:prior.createdAt}},{createdAt:prior.createdAt,id:{lt:prior.id}}]});
+    }
+    const result=await this.prisma.syncRecord.findMany({where,orderBy:[{createdAt:"desc"},{id:"desc"}],take:51,
+      select:{id:true,localId:true,tableName:true,version:true,isDeleted:true,deviceId:true,createdAt:true,updatedAt:true,payload:true}});
+    const page=result.slice(0,50);
+    return {...scope,records:page.map(r=>recordHistoryProjection(r.tableName,r.localId||r.id,r.payload as Record<string,unknown>,r)),nextCursor:result.length>50?page[page.length-1].id:null};
   }
   @Get("reconcile")
   async reconcile(@Req() req:{user:AuthUser},@Query("membershipId") membershipId?:string){
