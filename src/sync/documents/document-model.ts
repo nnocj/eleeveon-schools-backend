@@ -1,3 +1,5 @@
+import {sectionFits} from "./question-layout";
+import {pageDimensions} from "./page-layout";
 import {validatePageLayout,legacyPageLayout,columnsFit,type PageLayout} from "./page-layout";
 import { validateMaterialInfo, type MaterialInfo } from "./material-model";
 import { validateLessonPlan, lessonPlanPlainText, type LessonPlan } from "./lesson-plan";
@@ -85,6 +87,7 @@ export function fieldsFor(kind:DocumentKind,raw:unknown):DocumentFields {
  if(questionSet&&(kind!=="test"&&kind!=="question_bank"||richContent))fail("Invalid structured test content.");
  // Question collections may be freeform rich pages or structured question sets.
  const effective=pageLayout??legacyPageLayout(questionSet?.layout);
+ if(questionSet?.sections.some(s=>s.bodyLayout&&!sectionFits(pageDimensions(effective).contentMm,s.bodyLayout)))fail("A question section has columns too narrow for this paper.");
  const documents=[...(richContent?[richContent]:[]),...(questionSet?.sections.flatMap(s=>s.questions.map(q=>q.prompt))??[]),...(lessonPlan?.sections.map(s=>s.content)??[])];
  if(documents.some(doc=>doc.blocks.some(b=>b.type==="layout_break"&&b.kind==="section"&&!columnsFit(effective,b.columns))))fail("A section has columns too narrow for this paper. Change the section or page layout.");
  const body=lessonPlan?lessonPlanPlainText(lessonPlan):questionSet?questionSetPlainText(questionSet):richContent?richPlainText(richContent):v.body;
@@ -153,6 +156,10 @@ export function prepareDocument(scope:DocumentScope,actorId:string,command:Docum
  if(previous?.materialInfo&&command.operation==="save"&&!command.fields.materialInfo)fail("Update the app before editing this resource.");
  if(previous?.lessonPlan&&command.operation==="save"&&!command.fields.lessonPlan)fail("Update the app before editing this structured lesson.");
  if(usesExamFormat(previous?.questionSet)&&command.operation==="save"&&!usesExamFormat(command.fields.questionSet))fail("Update the app before editing this formatted examination.");
+ if(command.operation==="save"&&previous?.questionSet&&command.fields.questionSet){
+  const before=previous.questionSet,next=command.fields.questionSet;
+  if(before.answerSheet&&!next.answerSheet||next.sections.some(s=>before.sections.some(old=>old.id===s.id&&old.bodyLayout)&&!s.bodyLayout))fail("Update the app before editing this question layout.");
+ }
  if(previous?.questionSet&&command.operation==="save"&&!command.fields.questionSet)fail("Update the app before editing this structured test.");
  if(previous?.richContent&&command.operation==="save"&&!command.fields.richContent&&!command.fields.questionSet&&!command.fields.lessonPlan)fail("Update the app before editing this formatted document.");
  // Deletes retain source content server-side as a tombstone; no hard delete.

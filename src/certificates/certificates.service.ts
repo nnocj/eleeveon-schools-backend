@@ -101,6 +101,14 @@ export class CertificatesService{
  private async batchResult(scope:Scope,id:string){
   const rows=await this.db.schoolCertificate.findMany({where:{...scope,batchId:id},select:summarySelect,orderBy:{recipientName:"asc"}});return {records:rows.map(summary)};
  }
+ async lookup(actor:AuthUser,schoolId:unknown,branchId:unknown,id:unknown,token:unknown){
+  const scope=certificateScope(actor,schoolId,branchId);
+  const key=typeof token==="string"&&tokenPattern.test(token)?{publicToken:token}:typeof id==="string"&&UUID.test(id)?{id}:null;
+  if(!key)throw new BadRequestException("Invalid certificate reference.");
+  const row=await this.db.schoolCertificate.findFirst({where:{...scope,...key},select:{id:true,certificateNumber:true,recipientName:true,status:true,batch:{select:{award:true}}}});
+  if(!row)throw new NotFoundException("Certificate not found in this branch.");
+  return {kind:"certificate",id:row.id,name:row.recipientName,reference:row.certificateNumber,status:row.status,detail:row.batch.award};
+ }
  async list(actor:AuthUser,schoolId:unknown,branchId:unknown,search:unknown,status:unknown,page:unknown){
   const scope=certificateScope(actor,schoolId,branchId),q=str(search).slice(0,180),n=Math.max(0,Math.min(10000,Math.trunc(Number(page)||0)));
   const where:Prisma.SchoolCertificateWhereInput={...scope,...(status==="active"||status==="revoked"?{status}:{}),...(q?{OR:[{recipientName:{contains:q,mode:"insensitive"}},{certificateNumber:{contains:q,mode:"insensitive"}},{batch:{award:{contains:q,mode:"insensitive"}}}]}:{})};

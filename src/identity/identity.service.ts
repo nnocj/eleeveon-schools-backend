@@ -1,3 +1,4 @@
+import {recordBarcode} from "./record-barcode";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { PrismaService } from "../prisma/prisma.service";
@@ -70,7 +71,7 @@ export class IdentityService {
     return {status, issuedAt:card.issuedAt, expiresAt:card.expiresAt,
       version:card.version, schoolId:card.schoolId, branchId:card.branchId,
       subjectType:card.subjectType, subjectId:card.subjectId,
-      verificationUrl: this.verificationUrl(card.publicId)};
+      verificationUrl: this.verificationUrl(card.publicId),barcodeValue:recordBarcode("identity",card.publicId)};
   }
 
   async getPolicy(actor: AuthUser, schoolId: string, branchId: string) {
@@ -93,6 +94,18 @@ export class IdentityService {
       create:{accountId:actor.accountId,...data,expiryMonths,showClassPublicly:data.showClassPublicly ?? true,showNamePublicly:data.showNamePublicly ?? false},
       update:{studentMode:data.studentMode,teacherMode:data.teacherMode,expiryMonths,showClassPublicly:data.showClassPublicly ?? true,showNamePublicly:data.showNamePublicly ?? false},
     });
+  }
+
+  async lookup(actor:AuthUser,scope:Scope,publicId:string,token?:string){
+    this.assertAccess(actor,scope);
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(publicId))throw new BadRequestException("Invalid credential reference.");
+    if(token&&token!==publicId+"."+this.signature(publicId))throw new NotFoundException("Credential not found.");
+    const card=await this.db.identityCardRegistry.findFirst({where:{accountId:actor.accountId,...scope,publicId}});
+    if(!card)throw new NotFoundException("Credential not found in this branch.");
+    let person:Record<string,unknown>|undefined;
+    try{person=await this.findPerson(actor.accountId,{...scope,subjectType:card.subjectType as IdentityPersonType,subjectId:card.subjectId});}catch(e){if(!(e instanceof NotFoundException)&&!(e instanceof BadRequestException))throw e;}
+    const status=card.status!=="active"?card.status:card.expiresAt&&card.expiresAt.getTime()<=Date.now()?"expired":person?"active":"inactive";
+    return {kind:"identity",id:card.publicId,status,subjectId:card.subjectId,subjectType:card.subjectType,reference:String(person?.admissionNumber||person?.staffNumber||""),name:String(person?.fullName||""),expiresAt:card.expiresAt};
   }
 
   async getCard(actor: AuthUser,input: PersonInput) {

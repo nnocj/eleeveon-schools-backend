@@ -1,3 +1,5 @@
+import { appendPeopleAudit, peopleAuditModule, STUDENT_AUDIT_MODULE, TEACHER_AUDIT_MODULE } from "../audit/record-audit-write";
+import { FINANCE_AUDIT_MODULE, isFinanceAuditTable, persistFinancePush, appendFinanceAudit, financeAuditData } from "../finance/finance-audit-write";
 import { narrowWorkspaceRecords } from "./progressive-workspace-scope";
 import { requestMemberships } from "../auth/request-authorization";
 import { MATERIAL_FORMAT_VERSION, sameMaterialFile, type MaterialAttachment } from "./documents/material-model";
@@ -86,6 +88,8 @@ type SyncResult = {
  */
 type NormalizedSyncPushRecord = Omit<SyncPushRecordDto, "localId"> & {
   localId: string;
+  auditClient?: unknown;
+  auditDeviceTime?: number;
 };
 
 /** Membership-authorized scope, never selected from untrusted client IDs. */
@@ -394,6 +398,7 @@ export class SyncService {
           const row={...target.row,version,updatedAt:now,isDeleted:true,active:false};
           const result=await tx.syncRecord.updateMany({where:{accountId,tableName:target.tableName,localId:String(target.row.id),version:version-1,isDeleted:false},data:{version,updatedAt:BigInt(now),isDeleted:true,payload:row as Prisma.InputJsonObject}});
           if(result.count!==1)throw new ConflictException("Record changed; refresh and try again.");
+          await appendFinanceAudit(tx, financeAuditData(actor,target.tableName,String(target.row.id),data[target.tableName as keyof typeof data]?.find(r=>r.id===target.row.id),row,"requirements", "server",version-1,version));
           merged[target.tableName]=(merged[target.tableName]??[]).map(r=>r.id===target.row.id?row:r);
         }
         return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records:financePreviewRows(m,actor.id,merged),replayed:deletion.replayed};
@@ -405,6 +410,8 @@ export class SyncService {
       const records=financePreviewRows(m,actor.id,merged);
       if(JSON.stringify(records).length>4000000)throw new ConflictException("Requirements preview exceeds response limit.");
       if(result.rows.length)await tx.syncRecord.createMany({data:result.rows.map(({tableName,row})=>({accountId,tableName,localId:String(row.id),deviceId:"finance-requirements-preview",version:1,updatedAt:BigInt(now),isDeleted:false,payload:row as Prisma.InputJsonObject}))});
+      const audits=result.rows.map(({tableName,row})=>financeAuditData(actor,tableName,String(row.id),undefined,row,"requirements","server",undefined,1)).filter((row):row is NonNullable<typeof row>=>row!==null);
+      if(audits.length)await tx.auditLog.createMany({data:audits});
       return {accountId,membershipId:m.id,schoolId:m.schoolId,branchId:m.branchId,role:m.role,records,replayed:result.replayed};
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});}catch(error){if(["P2034","P2002"].includes((error as {code?:string})?.code??""))throw new ConflictException("Concurrent requirement update; retry the same request after reconciliation.");throw error;}
   }
@@ -655,6 +662,13 @@ export class SyncService {
           payload: this.sanitizePayload(record.payload || {}, tableName),
         };
 
+        // Client evidence is retained in the private audit only, never in the shared record payload.
+        if (isFinanceAuditTable(tableName) || peopleAuditModule(tableName)) {
+          const clientEvidence=normalizedRecord.payload.auditClient;
+          normalizedRecord.auditClient = clientEvidence?.version===record.version && clientEvidence?.updatedAt===record.updatedAt ? clientEvidence : undefined;
+          normalizedRecord.auditDeviceTime = record.updatedAt;
+          delete normalizedRecord.payload.auditClient;
+        }
         await this.validateIncomingSyncRecord(
           actor,
           normalizedRecord,
@@ -674,7 +688,10 @@ export class SyncService {
             }
           }
         }
-        const saved = await this.upsertRecord(normalizedRecord);
+        const financeResult = isFinanceAuditTable(tableName) && (tableName!=="schoolCurrencySettings" || Boolean(normalizedRecord.payload?.branchId)) ? await persistFinancePush(this.prisma, actor, {...normalizedRecord, accountId}) : null;
+        const saved = financeResult ? financeResult.conflicted ? {
+          ...financeResult.record, conflictId: (await this.recordConflict({existing:financeResult.record,incoming:normalizedRecord,reason:"finance_version_conflict"}))?.id,
+        } : financeResult.record : await this.upsertRecord(actor, normalizedRecord);
         // The stale-write branch returns the EXISTING server row, even when
         // recording the conflict fails. Never acknowledge this as a write.
         if ("conflictId" in saved) {
@@ -696,7 +713,7 @@ export class SyncService {
             : {}),
         });
 
-        changedTables.add(tableName);
+        if (!financeResult?.replayed) changedTables.add(tableName);
       } catch (error: any) {
         results.push({
           tableName: record.tableName,
@@ -1823,7 +1840,7 @@ export class SyncService {
       query("webhooks", "webhook", "findMany", { where: { accountId }, orderBy: { updatedAt: "desc" }, take: 100 }),
       query("webhookLogs", "webhookLog", "findMany", { where: { accountId }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("integrationMappings", "integrationMapping", "findMany", { where: { accountId, active: true }, orderBy: { updatedAt: "desc" }, take: 500 }),
-      query("auditLogs", "auditLog", "findMany", { where: { accountId }, orderBy: { createdAt: "desc" }, take: 100 }),
+      query("auditLogs", "auditLog", "findMany", { where: { accountId, OR:[{moduleKey:null},{moduleKey:{notIn:[FINANCE_AUDIT_MODULE,STUDENT_AUDIT_MODULE,TEACHER_AUDIT_MODULE]}}] }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("backgroundJobs", "backgroundJob", "findMany", { where: { accountId }, orderBy: { createdAt: "desc" }, take: 100 }),
       query("storageUsages", "storageUsage", "findUnique", { where: { accountId } }),
       query("accountFeatureFlags", "accountFeatureFlag", "findMany", { where: { accountId }, orderBy: { key: "asc" } }),
@@ -3479,7 +3496,7 @@ export class SyncService {
     console.warn(`[student-quota][observe] account=${accountId} ${reason}`);
   }
 
-  private async upsertStudentWithAdmission(record: NormalizedSyncPushRecord) {
+  private async upsertStudentWithAdmission(actor: AuthUser, record: NormalizedSyncPushRecord) {
     const accountId = this.cleanId(record.accountId);
     const studentId = this.requireLocalId(record.localId, "students");
     const schoolId = this.cleanId(record.payload?.schoolId);
@@ -3497,6 +3514,7 @@ export class SyncService {
             where: { accountId, tableName: "students", localId: studentId },
             orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
           });
+          const audited = async (write: PromiseLike<any>) => appendPeopleAudit(tx, actor, existing, await write, record);
           if (record.cloudId) {
             const byCloud = await tx.syncRecord.findUnique({ where: { id: record.cloudId } });
             if (byCloud && (byCloud.accountId !== accountId || byCloud.tableName !== "students" || byCloud.localId !== studentId)) {
@@ -3564,13 +3582,13 @@ export class SyncService {
           // Deletion does not release an assigned number for reuse.
           if (record.isDeleted) {
             const newPayload = { ...record.payload, accountId };
-            if (existing) return tx.syncRecord.update({
+            if (existing) return audited(tx.syncRecord.update({
               where: { id: existing.id },
               data: { deviceId: record.deviceId || existing.deviceId, version: record.version, updatedAt: BigInt(record.updatedAt), isDeleted: true, payload: { ...newPayload, cloudId: existing.id } },
-            });
-            return tx.syncRecord.create({
+            }));
+            return audited(tx.syncRecord.create({
               data: { accountId, tableName: "students", localId: studentId, cloudId: record.cloudId || undefined, deviceId: record.deviceId || undefined, version: record.version, updatedAt: BigInt(record.updatedAt), isDeleted: true, payload: newPayload },
-            });
+            }));
           }
 
           // Apply quota only to a new active student (including restoration).
@@ -3622,22 +3640,22 @@ export class SyncService {
             admissionNumberConfirmed: Boolean(assignment),
           };
           if (existing) {
-            return tx.syncRecord.update({
+            return audited(tx.syncRecord.update({
               where: { id: existing.id },
               data: { localId: studentId, cloudId: existing.id, deviceId: record.deviceId || existing.deviceId,
                 version: record.version, updatedAt: BigInt(record.updatedAt), isDeleted: false,
                 payload: { ...payload, cloudId: existing.id } },
-            });
+            }));
           }
           const created = await tx.syncRecord.create({
             data: { accountId, tableName: "students", localId: studentId,
               deviceId: record.deviceId || undefined, version: record.version,
               updatedAt: BigInt(record.updatedAt), isDeleted: false, payload },
           });
-          return tx.syncRecord.update({
+          return audited(tx.syncRecord.update({
             where: { id: created.id },
             data: { cloudId: created.id, payload: { ...payload, cloudId: created.id } },
-          });
+          }));
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
         break;
       } catch (error: any) {
@@ -3654,8 +3672,8 @@ export class SyncService {
     return saved;
   }
 
-  private async upsertRecord(record: NormalizedSyncPushRecord) {
-    if (record.tableName === "students") return this.upsertStudentWithAdmission(record);
+  private async upsertRecord(actor: AuthUser, record: NormalizedSyncPushRecord) {
+    if (record.tableName === "students") return this.upsertStudentWithAdmission(actor, record);
     const accountId = this.cleanId(record.accountId);
 
     if (!accountId) {
@@ -3745,7 +3763,7 @@ export class SyncService {
         return { ...existing, conflictId: conflict?.id } as any;
       }
 
-      const saved = await this.prisma.syncRecord.update({
+      const update: Prisma.SyncRecordUpdateArgs = {
         where: { id: existing.id },
         data: {
           tableName: record.tableName,
@@ -3760,14 +3778,22 @@ export class SyncService {
             cloudId: cloudId || existing.cloudId || existing.id,
           },
         },
-      });
+      };
+      const saved = peopleAuditModule(record.tableName) ? await this.prisma.$transaction(async tx => {
+        // Capture the actual predecessor in the same transaction, not a stale
+        // snapshot from the earlier lookup. A concurrent change is retried by sync.
+        const prior=await tx.syncRecord.findUnique({where:{id:existing.id}});
+        if(!prior||prior.version!==existing.version||prior.updatedAt!==existing.updatedAt||prior.isDeleted!==existing.isDeleted)throw new ConflictException("Record changed while syncing; retry this revision.");
+        const row = await tx.syncRecord.update({...update,where:{id:prior.id,version:prior.version,updatedAt:prior.updatedAt,isDeleted:prior.isDeleted}});
+        return appendPeopleAudit(tx,actor,prior,row,record);
+      },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable}) : await this.prisma.syncRecord.update(update);
 
       await this.afterUpsertRecord(saved, record);
 
       return saved;
     }
 
-    const saved = await this.prisma.syncRecord.create({
+    const create: Prisma.SyncRecordCreateArgs = {
       data: {
         accountId,
         tableName: record.tableName,
@@ -3779,7 +3805,11 @@ export class SyncService {
         isDeleted: Boolean(record.isDeleted),
         payload,
       },
-    });
+    };
+    const saved = peopleAuditModule(record.tableName) ? await this.prisma.$transaction(async tx => {
+      const row=await tx.syncRecord.create(create);
+      return appendPeopleAudit(tx,actor,undefined,row,record);
+    }) : await this.prisma.syncRecord.create(create);
 
     await this.afterUpsertRecord(saved, record);
 

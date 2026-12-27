@@ -1,6 +1,6 @@
 import { FeatureGuard } from "../entitlements/feature.guard";
 import { RequireFeature } from "../entitlements/decorators/require-feature.decorator";
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Header, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import type { AuthRequest } from "../common/auth-user";
 import { IdentityService } from "./identity.service";
@@ -25,6 +25,11 @@ export class IdentityController {
 
   @Post("policy")
   savePolicy(@Req() req: AuthRequest, @Body() body: IdentityPolicyDto) { return this.identity.savePolicy(req.user, body); }
+
+  @Get("lookup") @Header("Cache-Control","private, no-store")
+  lookup(@Req() req:AuthRequest,@Query("schoolId") schoolId:string,@Query("branchId") branchId:string,@Query("id") id:string,@Query("token") token?:string){
+    return this.identity.lookup(req.user,{schoolId,branchId},id,token);
+  }
 
   @Get("card")
   getCard(@Req() req: AuthRequest, @Query("subjectType") subjectType: "student"|"teacher",

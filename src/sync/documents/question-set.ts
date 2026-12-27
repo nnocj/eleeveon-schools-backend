@@ -1,3 +1,4 @@
+import {validateSectionLayout,validateAnswerSheet,sectionLabel,type SectionLayout,type AnswerSheetLayout} from "./question-layout";
 import {DEFAULT_EXAM_LAYOUT,validateExamLayout,validateMarkingCriteria,criterionTotal,type ExamLayout,type MarkingCriterion} from "./exam-layout";
 import { mathIsComplete, richImageCount,richFromPlain,richPlainText,richRunText,validateRichDocument,type RichDocument,type RichMark,type TextStyle} from "./rich-document";
 
@@ -11,8 +12,8 @@ export const QUESTION_TYPES=["multiple_choice","true_false","short_answer","fill
 export type QuestionType=typeof QUESTION_TYPES[number];
 export const QUESTION_LABELS:Record<QuestionType,string>={multiple_choice:"Multiple choice",true_false:"True / false",short_answer:"Short answer",fill_blank:"Fill in the blank",theory:"Theory / essay",practical:"Practical / calculation",matching:"Matching"};
 export type Question={id:string;type:QuestionType;prompt:RichDocument;marks:number;topic:string;options:string[];correctIndex:number|null;answer:string;rubric?:MarkingCriterion[]};
-export type QuestionSection={id:string;title:string;instructions:string;questions:Question[];answerCount?:number|null};
-export type QuestionSet={version:1;instructions:string;durationMinutes:number|null;sections:QuestionSection[];layout?:ExamLayout};
+export type QuestionSection={id:string;title:string;instructions:string;questions:Question[];answerCount?:number|null;bodyLayout?:SectionLayout};
+export type QuestionSet={version:1;instructions:string;durationMinutes:number|null;sections:QuestionSection[];layout?:ExamLayout;answerSheet?:AnswerSheetLayout};
 export type QuestionAudience="student"|"key";
 const encoder=new TextEncoder();
 function object(v:unknown):Record<string,unknown>{
@@ -101,12 +102,12 @@ export function validateQuestionSet(raw:unknown):QuestionSet{
   });
   const answerCount=s.answerCount;
   if(answerCount!==undefined&&answerCount!==null&&(typeof answerCount!=="number"||!Number.isInteger(answerCount)||answerCount<1||answerCount>MAX_QUESTIONS))throw Error("Invalid optional question count.");
-  return {id,title:string(s.title,160,"Section title"),instructions:string(s.instructions,2000,"Section instructions"),questions,...(answerCount!==undefined?{answerCount:answerCount as number|null}:{})};
+  return {id,title:string(s.title,160,"Section title"),instructions:string(s.instructions,2000,"Section instructions"),questions,...(s.bodyLayout!==undefined?{bodyLayout:validateSectionLayout(s.bodyLayout)}:{}),...(answerCount!==undefined?{answerCount:answerCount as number|null}:{})};
  });
  // A persistent layout marker ensures older clients cannot silently remove
  // selection rules or marking criteria even when questions are copied.
- const enhanced=root.layout!==undefined||sections.some(s=>s.answerCount!==undefined||s.questions.some(q=>q.rubric!==undefined));
- const set:QuestionSet={version:QUESTION_FORMAT_VERSION,instructions:string(root.instructions,4000,"Instructions"),durationMinutes:duration as number|null,sections,...(enhanced?{layout:root.layout!==undefined?validateExamLayout(root.layout):{...DEFAULT_EXAM_LAYOUT}}:{})};
+ const enhanced=root.layout!==undefined||root.answerSheet!==undefined||sections.some(s=>s.bodyLayout!==undefined)||sections.some(s=>s.answerCount!==undefined||s.questions.some(q=>q.rubric!==undefined));
+ const set:QuestionSet={version:QUESTION_FORMAT_VERSION,instructions:string(root.instructions,4000,"Instructions"),durationMinutes:duration as number|null,sections,...(root.answerSheet!==undefined?{answerSheet:validateAnswerSheet(root.answerSheet)}:{}),...(enhanced?{layout:root.layout!==undefined?validateExamLayout(root.layout):{...DEFAULT_EXAM_LAYOUT}}:{})};
  if(encoder.encode(JSON.stringify(set)).length>MAX_QUESTION_SET_BYTES)throw Error("Test is too large. Split it or use smaller illustrations.");
  if(questionSetPlainText(set).length>32000)throw Error("Test text is too long. Split it into smaller documents.");
  return set;
@@ -124,7 +125,7 @@ export function questionReadiness(q:Question):string|null{
 export function paperReadiness(s:QuestionSet):string|null{
  if(!questionCount(s))return "Add at least one question.";
  let n=0;
- for(const section of s.sections){const optionalIssue=optionalSectionIssue(section);if(optionalIssue)return (section.title||"Section")+": "+optionalIssue;for(const q of section.questions){n++;const issue=questionReadiness(q);if(issue)return "Question "+n+": "+issue;}}
+ for(const section of s.sections){if(section.bodyLayout?.start!=null)n=section.bodyLayout.start-1;const optionalIssue=optionalSectionIssue(section);if(optionalIssue)return (section.title||"Section")+": "+optionalIssue;for(const q of section.questions){n++;const issue=questionReadiness(q);if(issue)return "Question "+n+": "+issue;}}
  return null;
 }
 function line(text:string,style:TextStyle="paragraph",marks:RichMark[]=[]):RichDocument {
@@ -132,18 +133,18 @@ function line(text:string,style:TextStyle="paragraph",marks:RichMark[]=[]):RichD
 }
 export function markingSchemeReadiness(set:QuestionSet):string|null{
  let n=0;
- for(const section of set.sections)for(const q of section.questions){
+ for(const section of set.sections){if(section.bodyLayout?.start!=null)n=section.bodyLayout.start-1;for(const q of section.questions){
   n++;
   if(q.rubric?.length&&(q.rubric.some(r=>!r.description.trim())||criterionTotal(q.rubric)!==q.marks))return "Question "+n+": complete the criteria and match their marks to the question total.";
- }
+ }}
  return null;
 }
-export type ExamPrintGroup={kind:"intro"|"section"|"question";parts:RichDocument[];pageBreakBefore:boolean;answerLines:number};
+export type ExamPrintGroup={kind:"intro"|"section"|"question";parts:RichDocument[];pageBreakBefore:boolean;answerLines:number;bodyLayout?:SectionLayout;choices?:string[];sectionStart?:boolean};
 /** Student groups never contain answer flags, topics, rubrics or answer notes.
  * Keep question and section grouping so renderers can apply pagination. */
 function projectGroups(set:QuestionSet,audience:QuestionAudience):ExamPrintGroup[]{
  const sections=set.sections,groups:ExamPrintGroup[]=[],layout=set.layout;
- const add=(kind:ExamPrintGroup["kind"],parts:RichDocument[],pageBreakBefore=false,answerLines=0)=>groups.push({kind,parts,pageBreakBefore,answerLines});
+ const add=(kind:ExamPrintGroup["kind"],parts:RichDocument[],pageBreakBefore=false,answerLines=0,bodyLayout?:SectionLayout,choices?:string[],sectionStart=false)=>groups.push({kind,parts,pageBreakBefore,answerLines,...(bodyLayout?{bodyLayout}:{}),...(choices?{choices}:{}),...(sectionStart?{sectionStart}: {})});
  if(audience==="student"){
   const parts=[line([set.durationMinutes===null?"":"Duration: "+set.durationMinutes+" minutes","Total marks: "+questionSetMarks(set)].filter(Boolean).join(" · "),"paragraph",["bold"])];
   if(set.instructions.trim())parts.push(line(set.instructions));add("intro",parts);
@@ -154,13 +155,18 @@ function projectGroups(set:QuestionSet,audience:QuestionAudience):ExamPrintGroup
   if(s.title.trim()||sections.length>1)parts.push(line((s.title.trim()||"Section "+(i+1))+" · "+sectionAwardedMarks(s)+" marks","heading2"));
   if(s.answerCount!=null&&s.answerCount<s.questions.length)parts.push(line("Answer "+s.answerCount+" of the "+s.questions.length+" questions in this section.","paragraph",["bold"]));
   if(audience==="student"&&s.instructions.trim())parts.push(line(s.instructions));
-  if(parts.length||layout?.sectionPageBreaks&&i>0)add("section",parts,!!layout?.sectionPageBreaks&&i>0);
+  if(parts.length||layout?.sectionPageBreaks&&i>0||sections.some(x=>x.bodyLayout))add("section",parts,!!layout?.sectionPageBreaks&&i>0,0,undefined,undefined,true);
+  if(s.bodyLayout?.start!=null)n=s.bodyLayout.start-1;
   for(const q of s.questions){
    n++;
-   const questionParts=[line("Question "+n+(audience==="key"||layout?.showMarks!==false?" · "+q.marks+(q.marks===1?" mark":" marks"):""),"paragraph",["bold"])];
+   const questionParts=[line((s.bodyLayout?sectionLabel(n,s.bodyLayout):"Question "+n)+(audience==="key"||(s.bodyLayout?s.bodyLayout.showMarks:layout?.showMarks!==false)?" · "+q.marks+(q.marks===1?" mark":" marks"):""),"paragraph",["bold"])];
    const choices=choicesFor(q);
    if(audience==="student"){
-    questionParts.push(q.prompt);
+    const first=q.prompt.blocks[0];
+    if(s.bodyLayout&&first?.type==="text"&&first.style==="paragraph"){
+     const prefix=sectionLabel(n,s.bodyLayout)+(s.bodyLayout.showMarks?" ("+q.marks+(q.marks===1?" mark":" marks")+")":"")+" ";
+     questionParts.splice(0,1,{...q.prompt,blocks:[{...first,runs:[{text:prefix,marks:["bold"]},...first.runs]},...q.prompt.blocks.slice(1)]});
+    }else questionParts.push(q.prompt);
     if(choices.length)questionParts.push(line(choices.map((v,j)=>optionLabel(j)+". "+v).join("\n")));
    }else{
     const choice=q.correctIndex===null?"":optionLabel(q.correctIndex)+". "+(choices[q.correctIndex]??"");
@@ -176,7 +182,7 @@ function projectGroups(set:QuestionSet,audience:QuestionAudience):ExamPrintGroup
      questionParts.push(line("Allocated: "+criterionTotal(q.rubric)+" / "+q.marks+" marks","paragraph",["bold"]));
     }
    }
-   add("question",questionParts,false,audience==="student"&&!choices.length?(layout?.answerLines??0):0);
+   add("question",questionParts,false,audience==="student"&&!choices.length?(layout?.answerLines??0):0,audience==="student"?s.bodyLayout:undefined,audience==="student"&&s.bodyLayout&&choices.length?choices:undefined);
   }
  });
  return groups;

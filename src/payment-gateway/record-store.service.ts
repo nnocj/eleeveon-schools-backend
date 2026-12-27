@@ -1,3 +1,4 @@
+import { appendFinanceAudit, financeAuditData, isFinanceAuditTable, scopedFinance, sameFinanceScope, serialFinance } from "../finance/finance-audit-write";
 import {
   ForbiddenException,
   Injectable,
@@ -150,6 +151,22 @@ export class RecordStoreService {
   async create(user: AuthUser, tableName: OperationalTableName, payload: any) {
     const normalized = this.normalizePayload(user, payload);
 
+    const data = {
+        accountId: user.accountId, tableName,
+        localId: normalized.id || null, cloudId: normalized.cloudId || null,
+        deviceId: normalized.deviceId || "server", version: Number(normalized.version || 1),
+        updatedAt: BigInt(normalized.updatedAt), isDeleted: Boolean(normalized.isDeleted),
+        payload: normalized,
+    };
+    const shouldAudit = isFinanceAuditTable(tableName) && scopedFinance(normalized);
+    if(shouldAudit) {
+      const saved=await serialFinance(this.prisma,async tx=>{
+        const record=await tx.syncRecord.create({data});
+        await appendFinanceAudit(tx,financeAuditData(user,tableName,record.localId||record.id,undefined,normalized,"server-api",record.deviceId,undefined,record.version));
+        return record;
+      });
+      return this.recordToPayload(saved);
+    }
     const record = await this.prisma.syncRecord.create({
       data: {
         accountId: user.accountId,
@@ -168,6 +185,24 @@ export class RecordStoreService {
   }
 
   async update(user: AuthUser, tableName: OperationalTableName, cloudRecordId: string, patch: any) {
+    if(isFinanceAuditTable(tableName)){
+      const saved=await serialFinance(this.prisma,async tx=>{
+        const existing=await tx.syncRecord.findFirst({where:{id:cloudRecordId,accountId:user.accountId,tableName}});
+        if(!existing)throw new NotFoundException("Record not found.");
+        const old=(existing.payload||{}) as any;
+        this.assertScope(user,old);
+        const updated=this.normalizePayload(user,{...old,...(patch||{}),version:existing.version+1});
+        if(!Object.prototype.hasOwnProperty.call(patch||{},"auditReason"))delete updated.auditReason;
+        if(scopedFinance(old)&&(!sameFinanceScope(old,updated)||String(updated.id??"")!==String(old.id??"")))throw new ForbiddenException("Finance identity or branch cannot change.");
+        const record=await tx.syncRecord.update({where:{id:existing.id},data:{
+          localId:updated.id||existing.localId,cloudId:updated.cloudId||existing.cloudId,deviceId:updated.deviceId||existing.deviceId||"server",
+          version:updated.version,updatedAt:BigInt(updated.updatedAt),isDeleted:Boolean(updated.isDeleted),payload:updated,
+        }});
+        await appendFinanceAudit(tx,financeAuditData(user,tableName,record.localId||record.id,old,updated,"server-api",record.deviceId,existing.version,record.version));
+        return record;
+      });
+      return this.recordToPayload(saved);
+    }
     const existing = await this.prisma.syncRecord.findFirst({
       where: { id: cloudRecordId, accountId: user.accountId, tableName },
     });

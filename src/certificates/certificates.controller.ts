@@ -16,6 +16,8 @@ export class CertificatesController{
  template(@Req() req:AuthRequest,@Query("schoolId") schoolId:string,@Query("branchId") branchId:string,@Param("id") id:string){return this.service.template(req.user,schoolId,branchId,id);}
  @Post("templates") @UseGuards(FeatureGuard) @RequireFeature("reports") @Header("Cache-Control","private, no-store")
  saveTemplate(@Req() req:AuthRequest,@Body() body:unknown){return this.service.saveTemplate(req.user,body);}
+ @Get("lookup") @Header("Cache-Control","private, no-store")
+ lookup(@Req() req:AuthRequest,@Query("schoolId") schoolId:string,@Query("branchId") branchId:string,@Query("id") id:string,@Query("token") token:string){return this.service.lookup(req.user,schoolId,branchId,id,token);}
  @Get() @Header("Cache-Control","private, no-store")
  list(@Req() req:AuthRequest,@Query("schoolId") schoolId:string,@Query("branchId") branchId:string,@Query("search") search:string,@Query("status") status:string,@Query("page") page:string){return this.service.list(req.user,schoolId,branchId,search,status,page);}
  @Post("issue") @UseGuards(FeatureGuard) @RequireFeature("reports") @Header("Cache-Control","private, no-store")

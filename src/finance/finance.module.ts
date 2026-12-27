@@ -1,3 +1,4 @@
+import { FinanceAuditController } from "./finance-audit.controller";
 import { EntitlementsModule } from "../entitlements/entitlements.module";
 import { Module } from "@nestjs/common";
 
@@ -8,7 +9,7 @@ import { FinanceService } from "./finance.service";
 
 @Module({
   imports: [EntitlementsModule, AuthModule, PaymentGatewayModule],
-  controllers: [FinanceController],
+  controllers: [FinanceController, FinanceAuditController],
   providers: [FinanceService],
   exports: [FinanceService],
 })
