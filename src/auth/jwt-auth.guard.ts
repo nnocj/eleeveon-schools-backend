@@ -13,12 +13,19 @@
 import {
   ExecutionContext,
   Injectable,
+  ForbiddenException,
+  SetMetadata,
   UnauthorizedException,
 } from "@nestjs/common";
 
 import {
   AuthGuard,
 } from "@nestjs/passport";
+
+import { actorHasRestrictedPlatformRole } from "../common/roles";
+
+export const RESTRICTED_PLATFORM_ACCESS = "eleeveon.restricted-platform-access";
+export const AllowRestrictedPlatform = () => SetMetadata(RESTRICTED_PLATFORM_ACCESS, true);
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard(
@@ -47,6 +54,11 @@ export class JwtAuthGuard extends AuthGuard(
       );
     }
 
+    if (actorHasRestrictedPlatformRole(user as any) &&
+        !Reflect.getMetadata(RESTRICTED_PLATFORM_ACCESS, context.getHandler()) &&
+        !Reflect.getMetadata(RESTRICTED_PLATFORM_ACCESS, context.getClass())) {
+      throw new ForbiddenException("This internal role can access only its assigned operations workspace.");
+    }
     return user;
   }
 }

@@ -7,7 +7,7 @@ import {
   IsString,
 } from "class-validator";
 
-import { ALL_APP_ROLES } from "../../common/roles";
+import { LEGACY_APP_ROLES } from "../../common/roles";
 
 const MEMBERSHIP_STATUSES = [
   "invited",
@@ -21,7 +21,7 @@ export class CreateMembershipDto {
   @IsString()
   userId!: string;
 
-  @IsIn(ALL_APP_ROLES)
+  @IsIn(LEGACY_APP_ROLES)
   role!: string;
 
   @IsOptional()
@@ -83,7 +83,7 @@ export class CreateMembershipDto {
 
 export class UpdateMembershipDto {
   @IsOptional()
-  @IsIn(ALL_APP_ROLES)
+  @IsIn(LEGACY_APP_ROLES)
   role?: string;
 
   @IsOptional()

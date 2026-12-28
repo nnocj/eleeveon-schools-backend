@@ -30,6 +30,8 @@ import { PublicWebsitesModule } from "./public-websites/public-websites.module";
 // Eleeveon Hub
 import { SupportModule } from "./support/support.module";
 
+import { PlatformOperationsModule } from "./platform-operations/platform-operations.module";
+
 import { DriveModule } from "./drive/drive.module";
 
 @Module({
@@ -67,6 +69,7 @@ import { DriveModule } from "./drive/drive.module";
 
     // Hub: chat, devices, history, surveys, calls, backgrounds
     SupportModule,
+    PlatformOperationsModule,
   ],
 })
 export class AppModule {}

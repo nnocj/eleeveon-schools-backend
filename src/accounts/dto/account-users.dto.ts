@@ -7,7 +7,7 @@ import {
   MinLength,
 } from "class-validator";
 
-import { ALL_APP_ROLES } from "../../common/roles";
+import { LEGACY_APP_ROLES } from "../../common/roles";
 
 export class CreateAccountDto {
   @IsString()
@@ -113,7 +113,7 @@ export class CreateAccountUserDto {
   @MinLength(6)
   password!: string;
 
-  @IsIn(ALL_APP_ROLES)
+  @IsIn(LEGACY_APP_ROLES)
   role!: string;
 
   @IsOptional()
@@ -147,7 +147,7 @@ export class UpdateAccountUserDto {
   phone?: string;
 
   @IsOptional()
-  @IsIn(ALL_APP_ROLES)
+  @IsIn(LEGACY_APP_ROLES)
   role?: string;
 
   @IsOptional()

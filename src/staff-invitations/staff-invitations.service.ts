@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomBytes, createHash } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
+import { isRestrictedPlatformRole } from '../common/roles';
 import { PrismaService } from '../prisma/prisma.service';
 import type { AuthUser } from '../common/auth-user';
 
@@ -74,6 +75,7 @@ export class StaffInvitationsService {
       const invite = await tx.staffInvitation.findUniqueOrThrow({ where: { tokenHash } });
       let user = await tx.appUser.findUnique({ where: { email: invite.email } });
       if (user) {
+        if(isRestrictedPlatformRole(user.role))throw new ForbiddenException('Internal operations identities cannot accept school memberships');
         if (!actor || actor.id !== user.id || actor.accountId !== invite.accountId) throw new ForbiddenException('Sign in with the invited email before accepting');
         if (!user.active) throw new ForbiddenException('Inactive user');
       } else {

@@ -1,6 +1,9 @@
 export type AppRole =
   | "developer"
   | "platform_team"
+  | "marketing_manager"
+  | "marketing_staff"
+  | "customer_service"
   | "owner"
   | "super_admin"
   | "branch_admin"
@@ -13,6 +16,9 @@ export type AppRole =
 export const ALL_APP_ROLES: AppRole[] = [
   "developer",
   "platform_team",
+  "marketing_manager",
+  "marketing_staff",
+  "customer_service",
   "owner",
   "super_admin",
   "branch_admin",
@@ -168,4 +174,23 @@ export function isAdminLike(
         normalized,
       ),
   );
+}
+export const RESTRICTED_PLATFORM_ROLES = ["marketing_manager", "marketing_staff", "customer_service"] as const;
+export type RestrictedPlatformRole = typeof RESTRICTED_PLATFORM_ROLES[number];
+export function isRestrictedPlatformRole(role: unknown): role is RestrictedPlatformRole {
+  return RESTRICTED_PLATFORM_ROLES.includes(role as RestrictedPlatformRole);
+}
+// Existing account/school management must not create or assign restricted identities.
+export const LEGACY_APP_ROLES = ALL_APP_ROLES.filter(role => !isRestrictedPlatformRole(role));
+export function actorHasRestrictedPlatformRole(actor: {role?: unknown;activeRole?: unknown;memberships?: readonly {role?:unknown}[]}): boolean {
+  return isRestrictedPlatformRole(actor.role) || isRestrictedPlatformRole(actor.activeRole) || Boolean(actor.memberships?.some(m=>isRestrictedPlatformRole(m.role)));
+}
+
+/** A restricted staff login must belong exclusively to the configured platform account and exact account-level role. */
+export function dedicatedPlatformIdentityValid(accountId:string,fallbackRole:AppRole,memberships:readonly {role:AppRole;accountId?:string;schoolId?:string|null;branchId?:string|null;teacherId?:string|null;studentId?:string|null;parentId?:string|null}[],platformId:string|undefined):boolean {
+  const restricted=isRestrictedPlatformRole(fallbackRole)||memberships.some(m=>isRestrictedPlatformRole(m.role));
+  if(!restricted)return true;
+  if(!platformId||accountId!==platformId.trim()||!isRestrictedPlatformRole(fallbackRole)||memberships.length!==1)return false;
+  const m=memberships[0];
+  return m.role===fallbackRole&&m.accountId===accountId&&!m.schoolId&&!m.branchId&&!m.teacherId&&!m.studentId&&!m.parentId;
 }

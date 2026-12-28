@@ -4,7 +4,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeEventsService } from "../realtime/realtime-events.service";
 import { AuthUser } from "../common/auth-user";
 import { assertSameAccountOrDeveloper } from "../common/scope";
-import { isDeveloper, normalizeRole } from "../common/roles";
+import { isDeveloper, normalizeRole, isRestrictedPlatformRole } from "../common/roles";
 import {
   ChangeMyEmailDto,
   ChangeMyPasswordDto,
@@ -1267,6 +1267,7 @@ export class AccountsService {
 
     const role = normalizeRole(dto.role);
     if (!role) throw new BadRequestException("Invalid role.");
+    if(isRestrictedPlatformRole(role))throw new ForbiddenException("Use Operations > Portal access.");
 
     const actorRole = this.normalizedActorRole(actor.role);
 
@@ -1605,6 +1606,7 @@ export class AccountsService {
     const existing = await this.prisma.appUser.findUnique({ where: { id: userId } });
     if (!existing) throw new NotFoundException("User not found.");
     assertSameAccountOrDeveloper(actor, existing.accountId);
+    if(isRestrictedPlatformRole(existing.role)||isRestrictedPlatformRole(dto.role))throw new ForbiddenException("Use Operations > Portal access.");
     if ([dto.role, existing.role].includes("developer") || [dto.role, existing.role].includes("platform_team")) { if (!isDeveloper(actor.role)) throw new ForbiddenException("Only developer can manage platform users."); }
     if ([dto.role, existing.role].includes("super_admin") || [dto.role, existing.role].includes("owner")) this.assertCanManageOwnerOnly(actor.role);
     const user = await this.prisma.appUser.update({
@@ -1638,6 +1640,7 @@ export class AccountsService {
     const existing = await this.prisma.appUser.findUnique({ where: { id: userId } });
     if (!existing) throw new NotFoundException("User not found.");
     assertSameAccountOrDeveloper(actor, existing.accountId);
+    if(isRestrictedPlatformRole(existing.role))throw new ForbiddenException("Use Operations > Portal access.");
     if ((existing.role === "developer" || existing.role === "platform_team") && !isDeveloper(actor.role)) throw new ForbiddenException("Only developer can manage platform users.");
     if (existing.role === "super_admin" || existing.role === "owner") this.assertCanManageOwnerOnly(actor.role);
     if (existing.id === actor.id && dto.active === false) throw new BadRequestException("You cannot deactivate your own login.");

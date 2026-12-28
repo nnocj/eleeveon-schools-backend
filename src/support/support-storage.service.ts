@@ -112,6 +112,11 @@ export class SupportStorageService {
     const {error}=await this.storage.storage.from(this.bucket).remove([storageKey]);
     if (error) throw new ServiceUnavailableException("Could not delete private media.");
   }
+  /** Scoped case links are issued only when requested and expire after a minute. */
+  async scopedDownloadUrl(attachment: SupportAttachment): Promise<string | null> {
+    const {data,error}=await this.storage.storage.from(this.bucket).createSignedUrl(attachment.storageKey,60,{download:attachment.name});
+    return error?null:data?.signedUrl||null;
+  }
   async signedUrl(attachment: SupportAttachment): Promise<string | null> {
     const { data, error } = await this.storage.storage.from(this.bucket).createSignedUrl(
       attachment.storageKey, 600,

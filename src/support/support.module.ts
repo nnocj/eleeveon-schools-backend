@@ -13,6 +13,7 @@ import { SupportBackgroundsService } from "./support-backgrounds.service";
 @Module({
   imports: [PrismaModule],
   controllers: [SupportController],
+  exports: [SupportStorageService],
   providers: [TutorialStorageService, SupportTutorialsService, SupportService, SupportStorageService, SupportSurveysService, SupportLiveService, SupportDeviceLinksService, SupportBackgroundsService],
 })
 export class SupportModule {}

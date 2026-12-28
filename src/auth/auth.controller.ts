@@ -3,7 +3,7 @@ import type { Request, Response } from 'express';
 import { AuthService, type AuthenticatedSessionActor } from './auth.service';
 import { DurableSessionService } from './durable-session.service';
 import { LoginDto, RegisterDto, GoogleChallengeDto, GoogleLoginDto, GoogleRegisterDto, GoogleLinkDto } from './dto/auth.dto';
-import { JwtAuthGuard } from './jwt-auth.guard';
+import { JwtAuthGuard, AllowRestrictedPlatform } from './jwt-auth.guard';
 import { SchoolsGoogleService } from './schools-google.service';
 import { OfflineGrantService } from './offline-grant.service';
 
@@ -135,5 +135,6 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Get('deployment-context') deploymentContext(@Req() req: AuthenticatedRequest) { return this.authService.deploymentContext(req.user); }
   @UseGuards(JwtAuthGuard)
+  @AllowRestrictedPlatform()
   @Get('me') me(@Req() req: AuthenticatedRequest) { return this.authService.me(req.user); }
 }

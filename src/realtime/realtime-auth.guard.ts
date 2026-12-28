@@ -1,3 +1,4 @@
+import { actorHasRestrictedPlatformRole } from "../common/roles";
 import { readRequestAuthorization } from "../auth/request-authorization";
 import { Injectable, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -47,7 +48,8 @@ export class RealtimeAuthGuard {
     if (payload.sid && (!Number.isFinite(payload.browserSessionExpiresAt) || payload.browserSessionExpiresAt <= Date.now())) {
       throw new UnauthorizedException("Realtime session expired.");
     }
-    await readRequestAuthorization(this.prisma, id, accountId, payload.sid);
+    const { user } = await readRequestAuthorization(this.prisma, id, accountId, payload.sid);
+    if (actorHasRestrictedPlatformRole(user)) throw new UnauthorizedException("Restricted operations roles do not use school realtime channels.");
     return {
       browserSessionExpiresAt: payload.browserSessionExpiresAt,
       id,

@@ -2801,3 +2801,42 @@ model SchoolAcademicTemplateAssignment {
   @@unique([accountId, schoolId, branchId, classId, kind], map: "SchoolAcademicTemplateAssignment_accountId_schoolId_branch_key")
   @@index([accountId, schoolId, branchId, kind], map: "SchoolAcademicTemplateAssignment_accountId_schoolId_branch_idx")
 }
+
+// Eleeveon internal operations. Deliberately separate from school SyncRecord,
+// subscription state, and school-account data.
+model PlatformOperationsRecord {
+  id             String   @id @default(uuid())
+  accountId      String
+  kind           String
+  departmentId   String?
+  teamId         String?
+  assigneeId     String?
+  schoolRecordId String?
+  ownerUserId    String
+  data           Json
+  version        Int      @default(1)
+  isDeleted      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([accountId, kind, isDeleted])
+  @@index([accountId, teamId])
+  @@index([accountId, assigneeId])
+  @@index([accountId, schoolRecordId])
+  @@index([accountId, kind, isDeleted, createdAt, id], map: "PlatformOperationsRecord_review_page_idx")
+}
+
+model PlatformOperationsAudit {
+  id          String   @id @default(uuid())
+  accountId   String
+  recordId    String
+  kind        String
+  actorUserId String
+  action      String
+  version     Int
+  teamId      String?
+  createdAt   DateTime @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([accountId, recordId])
+}

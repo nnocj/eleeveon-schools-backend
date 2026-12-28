@@ -16,7 +16,7 @@ import type {
   AppRole,
 } from "../common/roles";
 import {
-  normalizeRole,
+  normalizeRole,dedicatedPlatformIdentityValid,
 } from "../common/roles";
 import { configuredTrialData, configuredIndependentTrialData } from "../billing/commercial-trial";
 import { commercialMetadata, PUBLISHED_COMMERCIAL_KEY } from "../billing/commercial-rules";
@@ -665,6 +665,10 @@ export class AuthService {
         loaded.role,
         "The account user has an invalid role.",
       );
+
+    if (!dedicatedPlatformIdentityValid(loaded.accountId,fallbackRole,memberships,process.env.ELEEVEON_PLATFORM_ACCOUNT_ID)) {
+      throw new UnauthorizedException("This dedicated platform account has an invalid role or membership configuration.");
+    }
 
     /*
      * A default membership provides initial workspace context only.

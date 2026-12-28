@@ -8,7 +8,7 @@ import {
 import type { Prisma } from "@prisma/client";
 
 import { AuthUser } from "../common/auth-user";
-import { isDeveloper, normalizeRole } from "../common/roles";
+import { isDeveloper, normalizeRole, isRestrictedPlatformRole } from "../common/roles";
 import { assertSameAccountOrDeveloper } from "../common/scope";
 import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeEventsService } from "../realtime/realtime-events.service";
@@ -431,6 +431,7 @@ export class MembershipsService {
     accountId: string,
     targetRole: string,
   ): Promise<void> {
+    if(isRestrictedPlatformRole(targetRole))throw new ForbiddenException("Use Operations > Portal access.");
     const normalizedActorRole =
       this.normalizeMembershipRole(actor.role);
 
@@ -676,6 +677,7 @@ export class MembershipsService {
           id: dto.userId,
           accountId: targetAccountId,
           active: true,
+          role: {notIn:["marketing_manager","marketing_staff","customer_service"]},
         },
         select: {
           id: true,
