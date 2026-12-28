@@ -382,7 +382,7 @@ export class PlatformOperationsController{
   return this.prisma.$transaction(async tx=>{
    const s=await this.hubScope(req.user,tx);
    const rows=await tx.platformOperationsRecord.findMany({where:{accountId:s.accountId,kind:"support",isDeleted:false,NOT:{data:{path:["hubConversationId"],equals:Prisma.AnyNull}},...(after?{id:{gt:after}}:{}),...(s.role==="developer"?{}:{assigneeId:s.userId,teamId:{in:s.teamIds}})},orderBy:{id:"asc"},take:26});
-   const items=[];
+   const items: Array<ReturnType<PlatformOperationsController["hubSummary"]>> = [];
    for(const row of rows.slice(0,25)){
     try{const h=await this.hubCase(tx,s,row.id);items.push(this.hubSummary(h.row,h.school,h.conversation));}catch(e){if(!(e instanceof ForbiddenException))throw e;}
    }
