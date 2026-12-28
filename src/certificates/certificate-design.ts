@@ -1,8 +1,9 @@
+import {isTemplateFont,validateTemplateStyle,type TemplateStyle} from "../template-art/design-style";
 import {validateBarcodeStyle,validateBarcodeBounds,type BarcodeStyle} from "../identity/barcode-design";
 import {qrColorError,CERTIFICATE_QR_DEFAULTS} from "./credential-qr-colors";
 /** Strict, bounded certificate design contract. Only embedded raster images are accepted. */
 export const CERTIFICATE_FIELDS = ["Recipient name","School name","Award","Date","Admission number","Class","Certificate number","Certificate QR","Certificate barcode","School logo","Branch name"] as const;
-export type CertificateElement = BarcodeStyle & {id:string;text:string;field:string;x:number;y:number;w:number;h:number;size:number;color:string;bold:boolean;image?:string;kind?:"text"|"shape";fill?:string;border?:number;borderColor?:string;align?:"left"|"center"|"right";font?:string;italic?:boolean;locked?:boolean;qrForegroundColor?:string;qrBackgroundColor?:string};
+export type CertificateElement = BarcodeStyle & TemplateStyle & {id:string;text:string;field:string;x:number;y:number;w:number;h:number;size:number;color:string;bold:boolean;image?:string;kind?:"text"|"shape";fill?:string;border?:number;borderColor?:string;align?:"left"|"center"|"right";font?:string;italic?:boolean;locked?:boolean;qrForegroundColor?:string;qrBackgroundColor?:string};
 export type CertificateDesign = {id:string;name:string;kind:"Certificate";width:number;height:number;background:string;elements:CertificateElement[]};
 export const MAX_DESIGN_BYTES=1_450_000;
 export function cleanText(v:unknown,max:number,label:string,allowEmpty=false):string{
@@ -37,14 +38,14 @@ export function validateCertificateDesign(value:unknown,forIssue=true):Certifica
   const x=number(e.x,0,100),y=number(e.y,0,100),w=number(e.w,min,100),h=number(e.h,min,100);
   if(x+w>100.001||y+h>100.001)throw Error("A certificate layer extends beyond the paper.");
   const align=e.align===undefined?"left":e.align;if(align!=="left"&&align!=="center"&&align!=="right")throw Error("Invalid alignment.");
-  const font=e.font===undefined?"Arial":e.font;if(typeof font!=="string"||!["Arial","Georgia","Times New Roman","Verdana","Courier New"].includes(font))throw Error("Invalid font.");
+  const font=e.font===undefined?"Arial":e.font;if(typeof font!=="string"||!isTemplateFont(font))throw Error("Invalid font.");
   if(field==="Certificate QR"&&(w*width/100<25||h*height/100<25))throw Error("The verification QR must be at least 25 mm square.");
   if(kind==="shape"&&field)throw Error("Use a text or image layer for dynamic fields.");
   if(e.image&&field&&field!=="School logo")throw Error("A dynamic field cannot be replaced by an image.");
   const qr=field==="Certificate QR"?{...(e.qrForegroundColor!==undefined?{qrForegroundColor:hex(e.qrForegroundColor)}:{}),...(e.qrBackgroundColor!==undefined?{qrBackgroundColor:hex(e.qrBackgroundColor)}:{})}:{};
   if(qrColorError({...CERTIFICATE_QR_DEFAULTS,...qr}))throw Error(qrColorError({...CERTIFICATE_QR_DEFAULTS,...qr}));
   const bars=field==="Certificate barcode"?validateBarcodeStyle(e):{};if(field==="Certificate barcode")validateBarcodeBounds(w*width/100,h*height/100,bars);
-  return {...bars,...qr,id,text:cleanText(e.text,600,"layer text",true),field,x,y,w,h,size:number(e.size,6,100),color:hex(e.color),bold:bool(e.bold),kind,align,font,...(e.image?{image:image(e.image)}:{}),...(e.fill?{fill:hex(e.fill)}:{}),...(e.border!==undefined?{border:number(e.border,0,12)}:{}),...(e.borderColor?{borderColor:hex(e.borderColor)}:{}),...(e.italic!==undefined?{italic:bool(e.italic)}:{}),...(e.locked!==undefined?{locked:bool(e.locked)}:{})} as CertificateElement;
+  return {...bars,...qr,...validateTemplateStyle(e,kind,field),id,text:cleanText(e.text,600,"layer text",true),field,x,y,w,h,size:number(e.size,6,100),color:hex(e.color),bold:bool(e.bold),kind,align,font,...(e.image?{image:image(e.image)}:{}),...(e.fill?{fill:hex(e.fill)}:{}),...(e.border!==undefined?{border:number(e.border,0,12)}:{}),...(e.borderColor?{borderColor:hex(e.borderColor)}:{}),...(e.italic!==undefined?{italic:bool(e.italic)}:{}),...(e.locked!==undefined?{locked:bool(e.locked)}:{})} as CertificateElement;
  });
  if(forIssue)for(const field of ["Recipient name","School name","Award","Date","Certificate number","Certificate QR"])if(!elements.some(e=>e.field===field))throw Error("Add the "+field+" field before issuing.");
  const result:CertificateDesign={id:cleanText(d.id,128,"design ID"),name:cleanText(d.name,200,"template name"),kind:"Certificate",width,height,background:image(d.background),elements};

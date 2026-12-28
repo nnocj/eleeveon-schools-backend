@@ -1,8 +1,9 @@
+import {isTemplateFont,validateTemplateStyle,type TemplateStyle} from "../template-art/design-style";
 import {validateBarcodeStyle,validateBarcodeBounds,type BarcodeStyle} from "../identity/barcode-design";
 /** Shared contract for school-authored academic documents. No HTML/SVG or external image URLs. */
 export const ACADEMIC_KINDS=["Student report","Class broadsheet","Subject broadsheet"] as const;
 export type AcademicKind=typeof ACADEMIC_KINDS[number];
-export type AcademicElement=BarcodeStyle&{id:string;text:string;field:string;x:number;y:number;w:number;h:number;size:number;color:string;bold:boolean;image?:string;kind?:"text"|"shape"|"table";fill?:string;border?:number;borderColor?:string;align?:"left"|"center"|"right";font?:string;italic?:boolean;columns?:string;locked?:boolean;labelFor?:string};
+export type AcademicElement=BarcodeStyle&TemplateStyle&{id:string;text:string;field:string;x:number;y:number;w:number;h:number;size:number;color:string;bold:boolean;image?:string;kind?:"text"|"shape"|"table";fill?:string;border?:number;borderColor?:string;align?:"left"|"center"|"right";font?:string;italic?:boolean;columns?:string;locked?:boolean;labelFor?:string};
 export type AcademicDesign={id:string;name:string;kind:AcademicKind;width:number;height:number;background:string;elements:AcademicElement[]};
 export const MAX_ACADEMIC_DESIGN_BYTES=1_450_000;
 const common=["School name","School logo","School motto","School address","School phone","Branch name","Class","Academic period","Academic structure","Report title","Assessment status","Date","Page"] as const;
@@ -34,7 +35,7 @@ export function validateAcademicDesign(value:unknown,forUse=true):AcademicDesign
   const x=num(e.x,0,100),y=num(e.y,0,100),w=num(e.w,type==="shape"?.3:1,100),h=num(e.h,type==="shape"?.3:1,100);
   if(x+w>100.001||y+h>100.001)throw Error("A template layer extends beyond the paper.");
   const align=e.align??"left",font=e.font??"Arial";
-  if(!["left","center","right"].includes(String(align))||!["Arial","Georgia","Times New Roman","Verdana","Courier New"].includes(String(font)))throw Error("Invalid academic template font or alignment.");
+  if(!["left","center","right"].includes(String(align))||!isTemplateFont(font))throw Error("Invalid academic template font or alignment.");
   let columns:string|undefined;
   if(type==="table"){
    tables++;const names=txt(e.columns,500,"table columns").split(",").map(c=>c.trim());
@@ -48,7 +49,7 @@ export function validateAcademicDesign(value:unknown,forUse=true):AcademicDesign
   // A dynamic image field always uses the school or recipient's real image.
   const image=e.image&&!field?raster(e.image):undefined;
   const bars=field==="Student barcode"?validateBarcodeStyle(e):{};if(field==="Student barcode")validateBarcodeBounds(w*width/100,h*height/100,bars);
-  return {...bars,id,text:txt(e.text,1500,"layer text",true),field,x,y,w,h,size:num(e.size,6,100),color:hex(e.color),bold:bool(e.bold),kind:type as AcademicElement["kind"],align:align as AcademicElement["align"],font:String(font),...(image?{image}:{}),...(columns?{columns}:{}),...(e.fill?{fill:hex(e.fill)}:{}),...(e.border!==undefined?{border:num(e.border,0,12)}:{}),...(e.borderColor?{borderColor:hex(e.borderColor)}:{}),...(e.italic!==undefined?{italic:bool(e.italic)}:{}),...(e.locked!==undefined?{locked:bool(e.locked)}:{}),...(labelFor?{labelFor}:{})};
+  return {...bars,...validateTemplateStyle(e,String(type),field),id,text:txt(e.text,1500,"layer text",true),field,x,y,w,h,size:num(e.size,6,100),color:hex(e.color),bold:bool(e.bold),kind:type as AcademicElement["kind"],align:align as AcademicElement["align"],font:String(font),...(image?{image}:{}),...(columns?{columns}:{}),...(e.fill?{fill:hex(e.fill)}:{}),...(e.border!==undefined?{border:num(e.border,0,12)}:{}),...(e.borderColor?{borderColor:hex(e.borderColor)}:{}),...(e.italic!==undefined?{italic:bool(e.italic)}:{}),...(e.locked!==undefined?{locked:bool(e.locked)}:{}),...(labelFor?{labelFor}:{})};
  });
  if(forUse){if(tables!==1)throw Error("Include exactly one repeating results table.");for(const field of requiredFields(kind))if(!elements.some(e=>e.field===field))throw Error("Add the "+field+" field before using the design.");}
  const result:AcademicDesign={id:txt(d.id,128,"design ID"),name:txt(d.name,200,"template name"),kind,width,height,background:raster(d.background),elements};
