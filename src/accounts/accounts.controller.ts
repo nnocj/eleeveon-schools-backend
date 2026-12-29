@@ -216,6 +216,14 @@ export class AccountsController {
     );
   }
 
+  // Branch and academic records remain in the normal sync pipeline.
+  // Access is granted only against the server-confirmed branch.
+  @Roles("owner", "super_admin")
+  @Post("me/branches/:branchId/access")
+  assignBranchAccess(@Req() req: any, @Param("branchId") branchId: string, @Body() body: unknown) {
+    return this.accountsService.assignBranchAccess(req.user, branchId, body);
+  }
+
   // Edit login contact details for an existing linked lower-role user.
   // The service enforces active branch scope and blocks privileged accounts.
   @Roles(

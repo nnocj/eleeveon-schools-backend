@@ -5,6 +5,8 @@ import {
   IsOptional,
   IsString,
   MinLength,
+  MaxLength,
+  Matches,
 } from "class-validator";
 
 import { LEGACY_APP_ROLES } from "../../common/roles";
@@ -188,6 +190,13 @@ export class UpdateAccountUserStatusDto {
 // ======================================================
 
 export class UpdateMyProfileDto {
+  // Small compressed JPEG, stored on the current AppUser (never Account/staff).
+  @IsOptional()
+  @IsString()
+  @MaxLength(32791)
+  @Matches(/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/)
+  profilePhoto?: string | null;
+
   @IsOptional()
   @IsString()
   @MinLength(2)

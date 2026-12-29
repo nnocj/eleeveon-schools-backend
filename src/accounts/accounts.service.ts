@@ -3,6 +3,7 @@ import * as bcrypt from "bcryptjs";
 import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeEventsService } from "../realtime/realtime-events.service";
 import { AuthUser } from "../common/auth-user";
+import { assignBranchOnboardingAccess } from "./branch-onboarding-access";
 import { assertSameAccountOrDeveloper } from "../common/scope";
 import { isDeveloper, normalizeRole, isRestrictedPlatformRole } from "../common/roles";
 import {
@@ -207,13 +208,14 @@ export class AccountsService {
   // sync across Account and AppUser. Password remains AppUser-only.
   // ======================================================
 
-  private async getSafeUser(userId: string) {
+  private async getSafeUser(userId: string, includePersonalPhoto = false) {
     return this.prisma.appUser.findUnique({
       where: { id: userId },
       select: {
         id: true,
         accountId: true,
         fullName: true,
+        profilePhoto: includePersonalPhoto,
         email: true,
         phone: true,
         role: true,
@@ -258,7 +260,7 @@ export class AccountsService {
   }
 
   async getMyProfile(actor: AuthUser) {
-    const user = await this.getSafeUser(actor.id);
+    const user = await this.getSafeUser(actor.id, true);
     if (!user) throw new NotFoundException("Current user not found.");
 
     assertSameAccountOrDeveloper(actor, user.accountId);
@@ -296,7 +298,19 @@ export class AccountsService {
       },
     });
 
-    if (!existing) throw new NotFoundException("Current user not found.");
+    if (!existing || !existing.active) throw new NotFoundException("Current active user not found.");
+    if (dto.profilePhoto !== undefined && dto.profilePhoto !== null) {
+      const prefix = "data:image/jpeg;base64,";
+      const encoded = dto.profilePhoto.slice(prefix.length);
+      const bytes = Buffer.from(encoded, "base64");
+      // Reject arbitrary data/URLs and malformed or oversized payloads.
+      if (!dto.profilePhoto.startsWith(prefix) || bytes.length < 4 ||
+          bytes.length > 24 * 1024 || bytes.toString("base64") !== encoded ||
+          bytes[0] !== 0xff || bytes[1] !== 0xd8 ||
+          bytes[bytes.length-2] !== 0xff || bytes[bytes.length-1] !== 0xd9) {
+        throw new BadRequestException("Choose a valid compressed JPEG profile image up to 24 KB.");
+      }
+    }
     assertSameAccountOrDeveloper(actor, existing.accountId);
 
     const ownerLevel = this.isOwnerLevelRole(actor.role);
@@ -312,6 +326,7 @@ export class AccountsService {
               ? dto.fullName.trim()
               : undefined,
           phone: normalizedPhone,
+          profilePhoto: dto.profilePhoto,
           preferredLocale:
             dto.preferredLocale !== undefined
               ? dto.preferredLocale.trim() || null
@@ -330,7 +345,7 @@ export class AccountsService {
     });
 
     const [user, account] = await Promise.all([
-      this.getSafeUser(existing.id),
+      this.getSafeUser(existing.id, true),
       this.getOwnerAccount(existing.accountId),
     ]);
 
@@ -477,7 +492,7 @@ export class AccountsService {
     }
 
     const [user, updatedAccount] = await Promise.all([
-      this.getSafeUser(existing.id),
+      this.getSafeUser(existing.id, true),
       this.getOwnerAccount(existing.accountId),
     ]);
 
@@ -1661,6 +1676,10 @@ export class AccountsService {
 
   async deleteUser(actor: AuthUser, userId: string) {
     return this.updateUserStatus(actor, userId, { active: false });
+  }
+
+  async assignBranchAccess(actor: AuthUser, branchId: string, body: unknown) {
+    return assignBranchOnboardingAccess(this.prisma, this.realtime, actor, branchId, body);
   }
 
   async getOwnerRecords(accountId: string, tableName: "schools" | "branches") {

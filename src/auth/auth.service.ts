@@ -789,6 +789,11 @@ export class AuthService {
     actor: AuthenticatedSessionActor,
     includeToken: boolean,
   ) {
+    // Photo is display-only and fetched only when serializing a login/me/renewal
+    // response, never during the per-request authorization snapshot.
+    const personal = await this.prisma.appUser.findUnique({
+      where: { id: actor.id }, select: { profilePhoto: true },
+    });
     const payload = {
       sub:
         actor.id,
@@ -843,6 +848,7 @@ export class AuthService {
           actor.accountId,
         fullName:
           actor.fullName,
+        profilePhoto: personal?.profilePhoto ?? null,
         email:
           actor.email,
         phone:
