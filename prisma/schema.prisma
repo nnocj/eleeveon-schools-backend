@@ -2693,6 +2693,7 @@ model SupportHelpTutorial {
   video        String  @default("")
   roles        Json    @default("[]") @db.JsonB
   published    Boolean @default(false)
+  media        Json    @default("{}") @db.JsonB
 
   @@map("eleeveon_help_tutorial")
 }
