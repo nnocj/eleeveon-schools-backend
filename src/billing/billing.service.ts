@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -161,6 +162,15 @@ export class BillingService {
         "Only developer can manage platform billing setup."
       );
     }
+  }
+
+  private isUniqueConstraintError(error: unknown): boolean {
+    return (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "P2002"
+    );
   }
 
   private normalizePaymentMethod(method?: string): PaymentMethod {
@@ -736,6 +746,18 @@ export class BillingService {
       validateCommercialMetadata(metadata, {deploymentMode: dto.deploymentMode ?? "eleeveon_cloud", licenseModel: dto.licenseModel ?? "subscription", maxStudents: dto.maxStudents ?? null, currency: dto.currency?.trim().toUpperCase() || "GHS"});
     } catch (error) { throw new BadRequestException((error as Error).message); }
 
+    const normalizedCode = dto.code.toLowerCase().trim();
+    const existingCode = await this.prisma.subscriptionPlan.findUnique({
+      where: { code: normalizedCode },
+      select: { id: true },
+    });
+
+    if (existingCode) {
+      throw new ConflictException(
+        `A subscription plan with code "${normalizedCode}" already exists. Choose a different code or edit the existing plan.`
+      );
+    }
+
     const data: Prisma.SubscriptionPlanCreateInput = {
       ...planFields,
       ...this.normalizePlanPrices({
@@ -743,7 +765,7 @@ export class BillingService {
         priceTermly: dto.priceTermly,
         priceYearly: dto.priceYearly,
       }),
-      code: dto.code.toLowerCase().trim(),
+      code: normalizedCode,
       currency: dto.currency?.trim().toUpperCase() || "GHS",
       ...(features !== undefined
         ? {
@@ -757,9 +779,18 @@ export class BillingService {
         : {}),
     };
 
-    return this.prisma.subscriptionPlan.create({
-      data,
-    });
+    try {
+      return await this.prisma.subscriptionPlan.create({ data });
+    } catch (error) {
+      // The pre-check gives a friendly message; this also handles two
+      // concurrent requests attempting to create the same code.
+      if (this.isUniqueConstraintError(error)) {
+        throw new ConflictException(
+          `A subscription plan with code "${normalizedCode}" already exists. Choose a different code or edit the existing plan.`
+        );
+      }
+      throw error;
+    }
   }
 
   async updatePlan(
@@ -775,6 +806,19 @@ export class BillingService {
 
     if (!existing) {
       throw new NotFoundException("Plan not found.");
+    }
+
+    const normalizedCode = dto.code?.toLowerCase().trim();
+    if (normalizedCode && normalizedCode !== existing.code.toLowerCase().trim()) {
+      const duplicate = await this.prisma.subscriptionPlan.findUnique({
+        where: { code: normalizedCode },
+        select: { id: true },
+      });
+      if (duplicate && duplicate.id !== existing.id) {
+        throw new ConflictException(
+          `A subscription plan with code "${normalizedCode}" already exists. Choose a different code.`
+        );
+      }
     }
 
     const {
@@ -796,9 +840,9 @@ export class BillingService {
         priceTermly: dto.priceTermly,
         priceYearly: dto.priceYearly,
       }),
-      ...(dto.code
+      ...(normalizedCode
         ? {
-            code: dto.code.toLowerCase().trim(),
+            code: normalizedCode,
           }
         : {}),
       ...(dto.currency
@@ -818,10 +862,19 @@ export class BillingService {
         : {}),
     };
 
-    return this.prisma.subscriptionPlan.update({
-      where: { id, updatedAt: existing.updatedAt },
-      data,
-    });
+    try {
+      return await this.prisma.subscriptionPlan.update({
+        where: { id, updatedAt: existing.updatedAt },
+        data,
+      });
+    } catch (error) {
+      if (this.isUniqueConstraintError(error)) {
+        throw new ConflictException(
+          `A subscription plan with code "${normalizedCode || existing.code}" already exists. Choose a different code.`
+        );
+      }
+      throw error;
+    }
   }
 
   async deletePlan(actor: AuthUser, id: string) {
